@@ -38,15 +38,15 @@ logger = logging.getLogger(__name__)
 # "writers" and "papers" are how many run at once: the gateway's key is paced
 # at about 60 requests a minute, and a model turn takes about 3 s.
 PLANS = {
-    "network": {"max_seeds": 10, "seed_steps": (5, 8), "walkers": 4, "walk_seconds": 200,
+    "network": {"max_seeds": 8, "seed_steps": (5, 7), "walkers": 4, "walk_seconds": 160,
                 "parts": 6, "writers": 4, "statements": (3, 5), "citations": 24,
-                "writer_seconds": 250, "papers": 6, "words": (800, 2000), "run_seconds": 600},
+                "writer_seconds": 220, "papers": 6, "words": (800, 2000), "run_seconds": 600},
     "pathway": {"max_seeds": 5, "seed_steps": (3, 6), "walkers": 4, "walk_seconds": 150,
                 "parts": 4, "writers": 4, "statements": (2, 4), "citations": 12,
                 "writer_seconds": 200, "papers": 6, "words": (400, 1200), "run_seconds": 480},
 }
 PLAN_TURNS = 8
-WRITER_TURNS = 30
+WRITER_TURNS = 24
 MIN_PART_LEGS = 4
 POLL_SECONDS = 2.0
 
@@ -163,11 +163,13 @@ def writer_parts(segments, n_legs, parts, min_legs=MIN_PART_LEGS):
         else:
             ranges.append((lo, n_legs))
     target = max(min_legs, int(math.ceil(n_legs / float(max(1, parts)))))
-    # a seed that walked far is more than one Writer's share: cut it in pieces
+    # Prefer splitting at segment (jump) boundaries; subdivide a segment only
+    # when there are fewer segments than parts and it exceeds 1.5 * target.
     pieces = []
+    subdivide = len(segments) < parts
     for first, last in ranges:
         size = last - first + 1
-        chunks = max(1, int(round(size / float(target)))) if size > 1.5 * target else 1
+        chunks = max(1, int(round(size / float(target)))) if (subdivide and size > 1.5 * target) else 1
         step = int(math.ceil(size / float(chunks)))
         pieces.extend((a, min(last, a + step - 1)) for a in range(first, last + 1, step))
     out = []
@@ -326,7 +328,7 @@ class _ModelRunner:
 
 
 async def write_in_parallel(walker, card_text, pubmed, client, plan, deadline, cancelled=None,
-                            on_progress=None, write_one=None, card_ctx=None):
+                            on_progress=None, write_one=None, card_ctx=None, org_dir=None):
     """Stage 4. Returns (kept, dropped, store, contexts): the statements of
     every part in walk order, numbered 1..n across the walk. ``write_one``
     replaces the model Writer in tests: a coroutine taking a WriterContext."""
@@ -336,6 +338,7 @@ async def write_in_parallel(walker, card_text, pubmed, client, plan, deadline, c
     n_legs = len(walker.chain)
     parts = writer_parts(walker.segments, n_legs, plan["parts"])
     store = literature.LiteratureStore()
+    await asyncio.to_thread(writer_mod.preseed_references, store, pubmed, walker, card_ctx, org_dir)
     slots = asyncio.Semaphore(plan["writers"])
     paper_slots = asyncio.Semaphore(plan["papers"])
     # About one paper per statement: the plan's citations are for a walk split
@@ -358,7 +361,24 @@ async def write_in_parallel(walker, card_text, pubmed, client, plan, deadline, c
         for j, (lo, hi) in enumerate(parts):
             if j != i:
                 seeds = [s["label"] for s in walker.segments if lo <= s["first"] <= hi]
-                lines.append("e%d to e%d: %s" % (lo, hi, ", ".join(seeds) or "the walk"))
+                if not seeds:
+                    seeds = [s["label"] for s in walker.segments if s["first"] <= lo <= s["last"]]
+                seed_set = set(seeds)
+                walked = []
+                for leg in walker.chain:
+                    if lo <= leg.n <= hi:
+                        for node_id in (leg.dst, leg.src):
+                            lbl = walker.label(node_id)
+                            if lbl and lbl not in seed_set and lbl not in walked:
+                                walked.append(lbl)
+                            if len(walked) >= 4:
+                                break
+                    if len(walked) >= 4:
+                        break
+                if seeds and walked:
+                    lines.append("e%d to e%d (%s): %s" % (lo, hi, ", ".join(seeds), ", ".join(walked)))
+                else:
+                    lines.append("e%d to e%d: %s" % (lo, hi, ", ".join(walked or seeds) or "the walk"))
         return "\n".join(lines)
 
     async def run_one(i):
@@ -379,8 +399,10 @@ async def write_in_parallel(walker, card_text, pubmed, client, plan, deadline, c
         await _wait(tasks, deadline, cancelled)
     finally:
         # The stage is over, by its deadline, a deleted job or every Writer
-        # done: a paper agent still queued for a gateway slot gives it back.
+        # done: a paper agent still queued for a gateway slot gives it back,
+        # and loop-bound locks are cleared before any post-Stage-4 rechecks.
         store.stopped.set()
+        store.fetching.clear()
     kept, dropped = [], []
     for c in contexts:
         if c.done:

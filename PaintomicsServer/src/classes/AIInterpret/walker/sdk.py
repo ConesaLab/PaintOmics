@@ -71,9 +71,9 @@ async def plan(ctx: RunContextWrapper[WalkContext], seeds: list[str], steps: int
 
 
 @function_tool(name_override="step", failure_error_function=_fail("step"))
-async def step(ctx: RunContextWrapper[WalkContext], to: str, reading: str, reason: str) -> str:
-    """Move one edge to a listed neighbour, with or against the arrow. reading: one sentence on what the node's values say in the design card's terms (name the layer). reason: why you go there. Closes that edge in that direction. Answers with the node's layers and its neighbours."""
-    return ctx.context.walker.step(to, reading, reason)
+async def step(ctx: RunContextWrapper[WalkContext], to: str, reading: str, reason: str, note: str = "") -> str:
+    """Move one edge to a listed neighbour, with or against the arrow. reading: one sentence on what the node's values say in the design card's terms (name the layer). reason: why you go there. note: optional concise observation (<=400 chars) pinned to this leg for the Writers, saving a separate note turn. Closes that edge in that direction. Answers with the node's layers and its neighbours."""
+    return ctx.context.walker.step(to, reading, reason, note=note)
 
 
 @function_tool(name_override="jump", failure_error_function=_fail("jump"))
@@ -105,18 +105,19 @@ PLANNER_INSTRUCTIONS = """You plan an Agentic Graph Walk over a biological graph
 
 """ + _READING_RULES + """
 
-1. scan(scope="graph").
-2. plan(seeds, steps, reason): choose the seed candidates that tell distinct biological stories, in the order they should be reported, and the total steps. A candidate whose values already differ at the baseline is a baseline difference, not a response; say so in the reason if you skip it. When the brief names an ANCHOR (the gene the experiment perturbed), the scan shows each candidate's distance from it (d=): make the nearest candidates the first seeds, so the walk starts where the perturbation acts and moves outward.
+1. The graph scan (scan(scope="graph")) is already included in your prompt (call scan(scope="graph") only if no scan output is shown).
+2. plan(seeds, steps, reason): choose the seed candidates that tell distinct biological stories, in the order they should be reported, and the total steps. Prefer candidates anchored in strong multi-omic or causal-cascade signals; a candidate whose values already differ at the baseline is a baseline difference, not a response -- say so in the reason if you skip it. When the brief names an ANCHOR (the gene the experiment perturbed), the scan shows each candidate's distance from it (d=): make the nearest candidates the first seeds, so the walk starts where the perturbation acts and moves outward along causal mechanisms.
 3. Your turn ends when plan answers "plan set". Several walkers then walk your seeds at the same time, one each."""
 
 SEGMENT_INSTRUCTIONS = """You walk ONE seed's neighbourhood in an Agentic Graph Walk over a biological graph with a user's multi-omics data laid over it. Other walkers walk the other seeds at the same time: an edge they walked shows as closed, a node they read as walked.
 
 """ + _READING_RULES + """
 
-1. Move with step (one edge, either direction of the arrow). Before every move give a reading: one sentence stating what the values of the node you go to SHOW, with the numbers -- direction, timing, which layers agree, whether a difference is already there at the baseline. A layer the card lists as unlabeled has columns c1..cN with no time or order: read its direction and size, not its timing. Name the layer and quote its numbers; every answer shows the layers of the relevant neighbours, so read them before you step. "Check whether..." is not a reading.
-2. Read the seed's relevant neighbours first, then follow what the values say. When the brief names an ANCHOR, every neighbour shows its distance from it (d=): between neighbours of similar heat take the nearer one, and do not wander away from the perturbation for a marginally hotter node. jump back to a node you walked when a branch is exhausted; code refuses a jump while a relevant unvisited neighbour is still open.
-3. Use scan(scope="here", radius=2) when the neighbours are few or you want to see what is hot two steps out.
-4. note what the Writer should not miss. Use your steps; stop when the neighbourhood is read and what is left repeats what you have.
+1. Move with step (one edge, either direction of the arrow). Neighbours list bracketed tags: edge tier (mech vs assoc), sign concordance (concordant vs discordant when both ends have relevant signed layers), relevant omic breadth (N omics), and whether stepping there is out of anchor radius. Prefer mech + concordant + multi-omic neighbours over assoc or discordant edges when heats are comparable, tracing cross-omic cascades (e.g. DNase-seq -> Gene expression -> Proteomics/Metabolomics/miRNA). Avoid neighbours marked out of anchor radius while a relevant neighbour within radius is unread.
+2. Before every move give a reading: one sentence stating what the values of the node you go to SHOW, with the numbers -- direction, timing, which layers agree, whether a difference is already there at the baseline. A layer the card lists as unlabeled has columns c1..cN with no time or order: read its direction and size, not its timing. Name the layer and quote its numbers; every answer shows the layers of the top relevant neighbours, so read them before you step. "Check whether..." is not a reading.
+3. Read the seed's relevant neighbours first, then follow what the values say. When the brief names an ANCHOR, every neighbour shows its distance from it (d=): between neighbours of similar heat take the nearer one, and do not wander away from the perturbation for a marginally hotter node. jump back to a node you walked when a branch is exhausted; code refuses a jump while a relevant unvisited neighbour is still open.
+4. Attach concise biological observations directly via step(..., note=...) (saving a separate note turn) whenever a step reveals a key cross-omic link or discordant hub; use standalone note() only when not stepping.
+5. Do NOT call scan on Turn 1 — your starting node's layers and neighbours are already in WHERE YOU STAND; call step() directly on Turn 1. Save scan(scope="here", radius=2) only for dead ends when open neighbours are exhausted. Use your steps; stop when the neighbourhood is read and what is left repeats what you have.
 
 Rules code enforces: only a listed neighbour; an edge closes per direction; the reading must name a layer of the node; a reading, reason or note may quote only values a layers block printed; budgets are counters, a refusal costs nothing."""
 
@@ -171,16 +172,21 @@ async def _run_loop(agent, walker, prompt, max_turns):
 
 
 async def run_plan_async(walker, card_text, max_turns=8, model=None, temperature=0.2):
-    """The planner: scan the graph and fix the seeds and the steps. Leaves
-    walker.plan None when the model never planned."""
+    """The planner: pre-scan the graph in Python when needed, then fix the seeds
+    and the steps. Leaves walker.plan None when the model never planned."""
+    if walker.ranked is None:
+        scan_text = walker.scan("graph")
+    else:
+        scan_text = next((t["answer"] for t in reversed(walker.turns) if t.get("tool") == "scan"), "")
     agent = Agent[WalkContext](name="Planner", model=model or _model(), instructions=PLANNER_INSTRUCTIONS,
                                model_settings=tool_turns(temperature), tools=PLANNER_TOOLS,
                                reset_tool_choice=False,
                                tool_use_behavior=finished_when(lambda c: c.walker.plan is not None or c.walker.done))
-    kickoff = ("DESIGN CARD\n%s\n%s\nGraph: %s. At most %d seeds; at least %d steps per seed; ceiling %d steps.\n"
-               "Begin with scan(scope=\"graph\")." % (
+    scan_block = ("\n\nGRAPH SCAN (pre-computed; choose seeds directly)\n%s" % scan_text) if scan_text else ""
+    kickoff = ("DESIGN CARD\n%s\n%s\nGraph: %s. At most %d seeds; at least %d steps per seed; ceiling %d steps.%s\n"
+               "Choose your seeds and call plan(seeds, steps, reason) now." % (
                    card_text, anchor_line(walker), walker.scope, walker.params["max_seeds"],
-                   walker.params.get("steps_per_seed", 1), walker.params["ceiling"]))
+                   walker.params.get("steps_per_seed", 1), walker.params["ceiling"], scan_block))
     await _run_loop(agent, walker, kickoff, max_turns)
     return walker
 

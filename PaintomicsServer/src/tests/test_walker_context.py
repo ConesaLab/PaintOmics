@@ -238,5 +238,153 @@ class RankByContextTest(unittest.TestCase):
         self.assertEqual(lit.rank_by_context([None, {"pmid": "1"}], self.CARD)[0]["pmid"], "1")
 
 
+class PubMedCacheTest(unittest.TestCase):
+    def test_abstracts_cache_batches_isolates_copies_and_honors_guard(self):
+        xml_map = {
+            "1001": _record("1001", MOUSE_B_CELL, title="First", year="2020"),
+            "1003": _record("1003", ("Humans", "Cohort Studies"), ("Review",), title="Second", year="2021"),
+        }
+        calls = []
+
+        def fake_request(_method, _url, **kwargs):
+            ids = kwargs["params"]["id"].split(",")
+            calls.append(ids)
+            return _Response(_xml(*(xml_map[i] for i in ids if i in xml_map)))
+
+        client = pubmed_client.PubMedClient()
+        client._request_with_retry = fake_request
+        first = client.fetch_abstracts(["1001"])
+        self.assertEqual(calls, [["1001"]])
+        # Mutating returned copy must not corrupt cached entry.
+        first[0]["mesh"].append("Mutated")
+        first[0]["sections"]["abstract"] = "Mutated"
+
+        second = client.fetch_abstracts(["1001", "1003"])
+        self.assertEqual(calls, [["1001"], ["1003"]])
+        by_pmid = {p["pmid"]: p for p in second}
+        self.assertNotIn("Mutated", by_pmid["1001"]["mesh"])
+        self.assertEqual(by_pmid["1001"]["sections"], {})
+
+        # Separate PubMedClient instance has an isolated cache.
+        other = pubmed_client.PubMedClient()
+        other._request_with_retry = fake_request
+        other.fetch_abstracts(["1001"])
+        self.assertEqual(calls, [["1001"], ["1003"], ["1001"]])
+
+        # Changing the retrieval guard changes the cache key.
+        saved = dict(pubmed_client._RETRIEVAL_GUARD)
+        try:
+            pubmed_client.set_retrieval_guard(date_ceiling="2020")
+            guarded = client.fetch_abstracts(["1001", "1003"])
+            self.assertEqual([p["pmid"] for p in guarded], ["1001"])
+            self.assertEqual(calls, [["1001"], ["1003"], ["1001"], ["1001", "1003"]])
+        finally:
+            pubmed_client._RETRIEVAL_GUARD.update(saved)
+
+    def test_pmcid_caches_none_on_ok_and_skips_errors(self):
+        client = pubmed_client.PubMedClient()
+        id_calls = []
+        fail_for = {"1003"}
+
+        class _JsonResp(object):
+            status_code = 200
+
+            def __init__(self, payload):
+                self._payload = payload
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return self._payload
+
+        def fake_request(_method, url, **kwargs):
+            params = kwargs.get("params") or {}
+            if url == client.IDCONV_URL:
+                batch = params["ids"].split(",")
+                id_calls.append(batch)
+                if any(p in fail_for for p in batch):
+                    raise RuntimeError("HTTP 429")
+                records = []
+                for p in batch:
+                    if p == "1001":
+                        records.append({"pmid": 1001, "pmcid": "PMC1001"})
+                    else:
+                        records.append({"pmid": int(p)})
+                return _JsonResp({"records": records})
+            if params.get("db") == "pubmed":
+                return _Response(_xml(*(_record(i, MOUSE_B_CELL) for i in params["id"].split(","))))
+            if params.get("db") == "pmc":
+                return _Response("<article><body><sec><title>Results</title><p>Aaa rose.</p></sec></body></article>")
+            raise RuntimeError("unexpected call")
+
+        client._request_with_retry = fake_request
+        # HTTP 200 OK caches both PMCID ("1001") and confirmed None ("1002").
+        pmap1 = client.convert_pmids_to_pmcids(["1001", "1002"])
+        self.assertEqual(pmap1, {"1001": "PMC1001", "1002": None})
+        pmap2 = client.convert_pmids_to_pmcids(["1001", "1002"])
+        self.assertEqual(pmap2, {"1001": "PMC1001", "1002": None})
+        self.assertEqual(id_calls, [["1001", "1002"]])
+
+        # Errors are NOT cached, so a failed PMID is retried on the next call.
+        pmap_err = client.convert_pmids_to_pmcids(["1001", "1003"])
+        self.assertEqual(pmap_err, {"1001": "PMC1001", "1003": None})
+        fail_for.clear()
+        pmap_retry = client.convert_pmids_to_pmcids(["1002", "1003"])
+        self.assertEqual(pmap_retry, {"1002": None, "1003": None})
+        self.assertEqual(id_calls, [["1001", "1002"], ["1003"], ["1003"]])
+
+        papers1 = client.fetch_papers(["1001"])
+        self.assertTrue(papers1[0]["full_text_available"])
+        papers1[0]["sections"]["results"] = "CORRUPTED"
+        papers2 = client.fetch_papers(["1001"])
+        self.assertEqual(papers2[0]["sections"]["results"], "Results Aaa rose.")
+        self.assertEqual(id_calls, [["1001", "1002"], ["1003"], ["1003"]])
+
+    def test_europepmc_uses_bounded_timeout_and_retries(self):
+        client = pubmed_client.PubMedClient()
+        seen_kwargs = []
+
+        class _NotFound(object):
+            status_code = 404
+
+            def raise_for_status(self):
+                raise AssertionError("404 should return None before raise_for_status")
+
+        def fake_request(method, url, **kwargs):
+            seen_kwargs.append((method, url, kwargs))
+            return _NotFound()
+
+        client._request_with_retry = fake_request
+        saved_delay = pubmed_client.AI_EUROPEPMC_DELAY
+        pubmed_client.AI_EUROPEPMC_DELAY = 0
+        try:
+            self.assertIsNone(client.fetch_europepmc_full_text("PMC999"))
+        finally:
+            pubmed_client.AI_EUROPEPMC_DELAY = saved_delay
+        self.assertEqual(len(seen_kwargs), 1)
+        self.assertEqual(seen_kwargs[0][2]["max_retries"], 1)
+        self.assertEqual(seen_kwargs[0][2]["timeout"], 6)
+
+    def test_concurrent_fetch_abstracts_is_thread_safe(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        client = pubmed_client.PubMedClient()
+        client._request_with_retry = lambda _m, _u, **kw: _Response(
+            _xml(*(_record(i, MOUSE_B_CELL) for i in kw["params"]["id"].split(","))))
+
+        def worker(idx):
+            papers = client.fetch_abstracts(["1001", "1002"])
+            ranked = lit.rank_by_context(papers, {"organism": "mouse", "system": "pre-B"})
+            ranked[0]["sections"]["extra"] = str(idx)
+            return len(ranked)
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            counts = list(pool.map(worker, range(12)))
+        self.assertEqual(counts, [2] * 12)
+        fresh = client.fetch_abstracts(["1001"])
+        self.assertEqual(fresh[0]["sections"], {})
+
+
 if __name__ == "__main__":
     unittest.main()

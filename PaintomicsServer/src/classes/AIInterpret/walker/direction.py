@@ -30,6 +30,7 @@ with no sign: no call is made about it and nothing is objected to.
 """
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 import time
 
@@ -184,6 +185,53 @@ def fits_values(client, stmt, hit, layer_text, temperature=TEMPERATURE, budget_s
     return {"consistent": out["consistent"], "note": str(out.get("note") or "")[:200]}
 
 
+def _check_one_hit(client, stmt, hit, walker, budget):
+    """Run the sequential claim -> fit -> flipped-fit checks for a single
+    (statement, regulator hit) pair and return (verdict, hit_objections)."""
+    row = hit["row"]
+    implied = regulators.implied_direction(row, hit["sign"])
+    verdict = {"gene": hit["gene"], "pathway": row["pathway"], "class": row["class"],
+               "data_sign": hit["sign"], "implied": implied, "claimed": None, "quote": "",
+               "fits": None, "fits_flipped": None, "consistent": True, "insensitive": False}
+    hit_objections = []
+    claim = fit = flipped = None
+    # The cited layer is shown whatever the member cap: its values
+    # are the ones data_sign was read from.
+    text = walker.overlay.layer_text(hit["node"], keep=[hit["layer"]])
+    kinds = _value_kind_of(walker.overlay, hit["node"])
+    try:
+        claim = claimed_direction(client, stmt, hit, budget_seconds=budget())
+        fit = fits_values(client, stmt, hit, text, budget_seconds=budget(), value_kind=kinds)
+        flipped = fits_values(client, stmt, hit,
+                              walker.overlay.layer_text(hit["node"], flip=True, keep=[hit["layer"]]),
+                              budget_seconds=budget(), value_kind=kinds)
+        if claim is None or fit is None or flipped is None:
+            verdict["unchecked"] = UNCHECKED_NO_ANSWER
+    except OutOfTime:
+        verdict["unchecked"] = UNCHECKED_OUT_OF_TIME
+    if claim is not None:
+        verdict["claimed"], verdict["quote"] = claim["claimed"], claim["quote"]
+        if claim["claimed"] != "none" and claim["claimed"] != implied:
+            verdict["consistent"] = False
+            hit_objections.append("%s is %s: its %s reports the pathway %s, not %s" % (
+                hit["gene"], _role(row), "fall" if hit["sign"] < 0 else "rise", implied, claim["claimed"]))
+    if fit is not None:
+        verdict["fits"] = fit["consistent"]
+    if flipped is not None:
+        verdict["fits_flipped"] = flipped["consistent"]
+    if fit is not None and flipped is not None and fit["consistent"] and flipped["consistent"]:
+        verdict["insensitive"] = True
+        hit_objections.append("the statement reads the same with %s's values reversed: state what the "
+                              "values show and which way they point" % hit["gene"])
+    if fit is not None and not fit["consistent"] and verdict["consistent"]:
+        verdict["consistent"] = False
+        verdict["fit_note"] = fit.get("note") or ""
+        hit_objections.append("the statement does not follow from %s's values: %s" % (hit["gene"], fit["note"]))
+    if hit_objections:
+        verdict["objections"] = list(hit_objections)
+    return verdict, hit_objections
+
+
 def direction_check(client, statements, walker, deadline=None):
     """(verdicts, objections) over the statements that cite a panel regulator.
 
@@ -208,53 +256,34 @@ def direction_check(client, statements, walker, deadline=None):
             raise OutOfTime("no time left for the call")
         return left
 
+    all_hits = [(stmt, hit_idx, hit) for stmt in statements
+                for hit_idx, hit in enumerate(panel_hits(stmt, walker))]
+    if not all_hits:
+        return {}, {}
+
     verdicts, objections = {}, {}
 
-    def object_to(stmt, verdict, sentence):
-        objections.setdefault(stmt["n"], []).append(sentence)
-        verdict.setdefault("objections", []).append(sentence)
+    def record(stmt_n, verdict, hit_objections):
+        verdicts.setdefault(stmt_n, []).append(verdict)
+        if hit_objections:
+            objections.setdefault(stmt_n, []).extend(hit_objections)
 
-    for stmt in statements:
-        for hit in panel_hits(stmt, walker):
-            row = hit["row"]
-            implied = regulators.implied_direction(row, hit["sign"])
-            verdict = {"gene": hit["gene"], "pathway": row["pathway"], "class": row["class"],
-                       "data_sign": hit["sign"], "implied": implied, "claimed": None, "quote": "",
-                       "fits": None, "fits_flipped": None, "consistent": True, "insensitive": False}
-            claim = fit = flipped = None
-            # The cited layer is shown whatever the member cap: its values
-            # are the ones data_sign was read from.
-            text = walker.overlay.layer_text(hit["node"], keep=[hit["layer"]])
-            kinds = _value_kind_of(walker.overlay, hit["node"])
-            try:
-                claim = claimed_direction(client, stmt, hit, budget_seconds=budget())
-                fit = fits_values(client, stmt, hit, text, budget_seconds=budget(), value_kind=kinds)
-                flipped = fits_values(client, stmt, hit,
-                                      walker.overlay.layer_text(hit["node"], flip=True, keep=[hit["layer"]]),
-                                      budget_seconds=budget(), value_kind=kinds)
-                if claim is None or fit is None or flipped is None:
-                    verdict["unchecked"] = UNCHECKED_NO_ANSWER
-            except OutOfTime:
-                verdict["unchecked"] = UNCHECKED_OUT_OF_TIME
-            if claim is not None:
-                verdict["claimed"], verdict["quote"] = claim["claimed"], claim["quote"]
-                if claim["claimed"] != "none" and claim["claimed"] != implied:
-                    verdict["consistent"] = False
-                    object_to(stmt, verdict, "%s is %s: its %s reports the pathway %s, not %s" % (
-                            hit["gene"], _role(row), "fall" if hit["sign"] < 0 else "rise", implied, claim["claimed"]))
-            if fit is not None:
-                verdict["fits"] = fit["consistent"]
-            if flipped is not None:
-                verdict["fits_flipped"] = flipped["consistent"]
-            if fit is not None and flipped is not None and fit["consistent"] and flipped["consistent"]:
-                verdict["insensitive"] = True
-                object_to(stmt, verdict, "the statement reads the same with %s's values reversed: state what the "
-                                         "values show and which way they point" % hit["gene"])
-            if fit is not None and not fit["consistent"] and verdict["consistent"]:
-                verdict["consistent"] = False
-                verdict["fit_note"] = fit.get("note") or ""
-                object_to(stmt, verdict, "the statement does not follow from %s's values: %s" % (hit["gene"], fit["note"]))
-            verdicts.setdefault(stmt["n"], []).append(verdict)
+    if len(all_hits) == 1:
+        stmt, _hit_idx, hit = all_hits[0]
+        verdict, hit_objections = _check_one_hit(client, stmt, hit, walker, budget)
+        record(stmt["n"], verdict, hit_objections)
+        return verdicts, objections
+
+    results = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [(stmt["n"], hit_idx, executor.submit(_check_one_hit, client, stmt, hit, walker, budget))
+                   for stmt, hit_idx, hit in all_hits]
+        for stmt_n, hit_idx, future in futures:
+            verdict, hit_objections = future.result()
+            results.append((stmt_n, hit_idx, verdict, hit_objections))
+    results.sort(key=lambda item: (item[0], item[1]))
+    for stmt_n, _hit_idx, verdict, hit_objections in results:
+        record(stmt_n, verdict, hit_objections)
     return verdicts, objections
 
 

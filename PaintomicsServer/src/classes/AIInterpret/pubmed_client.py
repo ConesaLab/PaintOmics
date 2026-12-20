@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 # GLOBAL rate limiter — shared across ALL threads
 _pubmed_lock = threading.Lock()
 _pubmed_last_request = 0.0
+_UNSET = object()
 
 # Section classification keywords
 _SECTION_KEYWORDS = {
@@ -121,6 +122,24 @@ class PubMedClient:
         # Unkeyed runs sit just under it; a key buys both headroom and the
         # higher 10/s ceiling.
         self.rate_limit = 0.11 if AI_PUBMED_API_KEY else 0.40
+        self._cache_lock = threading.Lock()
+        self._abstract_cache = {}
+        self._pmcid_cache = {}
+        self._pmc_cache = {}
+
+    @staticmethod
+    def _guard_key():
+        g = _guard()
+        return (g["blocked"], g["ceiling"])
+
+    @staticmethod
+    def _copy_paper(p):
+        return dict(
+            p,
+            sections=dict(p.get("sections") or {}),
+            mesh=list(p.get("mesh") or []),
+            pub_types=list(p.get("pub_types") or []),
+        )
 
     def _throttle(self):
         global _pubmed_last_request
@@ -209,20 +228,38 @@ class PubMedClient:
         pmids = _filter_ids(pmids)
         if not pmids:
             return []
-        params = {**self._base_params(), "db": "pubmed", "id": ",".join(pmids),
-                  "retmode": "xml", "rettype": "abstract"}
-        r = self._request_with_retry("GET", self.EFETCH_URL, params=params, timeout=15)
-        r.raise_for_status()
-        # The ceiling needs the year, which only exists after parsing -- so it
-        # is applied here rather than alongside the id filter above.
-        papers = self._parse_xml(r.text)
-        kept = [p for p in papers
-                if not is_blocked(p.get("pmid"), p.get("doi"))
-                and not _after_ceiling(p.get("year"))]
-        if len(kept) != len(papers):
-            logger.warning("retrieval guard: dropped %d paper(s) after parsing",
-                           len(papers) - len(kept))
-        return kept
+        pmids = list(dict.fromkeys(str(p) for p in pmids))
+        gkey = self._guard_key()
+        by_pmid = {}
+        uncached = []
+        with self._cache_lock:
+            for pmid in pmids:
+                hit = self._abstract_cache.get((pmid, gkey))
+                if hit is not None:
+                    by_pmid[pmid] = self._copy_paper(hit)
+                else:
+                    uncached.append(pmid)
+        if uncached:
+            params = {**self._base_params(), "db": "pubmed", "id": ",".join(uncached),
+                      "retmode": "xml", "rettype": "abstract"}
+            r = self._request_with_retry("GET", self.EFETCH_URL, params=params, timeout=15)
+            r.raise_for_status()
+            # The ceiling needs the year, which only exists after parsing -- so it
+            # is applied here rather than alongside the id filter above.
+            papers = self._parse_xml(r.text)
+            kept = [p for p in papers
+                    if not is_blocked(p.get("pmid"), p.get("doi"))
+                    and not _after_ceiling(p.get("year"))]
+            if len(kept) != len(papers):
+                logger.warning("retrieval guard: dropped %d paper(s) after parsing",
+                               len(papers) - len(kept))
+            with self._cache_lock:
+                for p in kept:
+                    pmid_str = str(p.get("pmid") or "")
+                    if pmid_str:
+                        self._abstract_cache[(pmid_str, gkey)] = self._copy_paper(p)
+                        by_pmid[pmid_str] = self._copy_paper(p)
+        return [by_pmid[p] for p in pmids if p in by_pmid]
 
     def _parse_xml(self, xml_text):
         papers = []
@@ -269,9 +306,19 @@ class PubMedClient:
         if not pmids:
             return result
 
+        gkey = self._guard_key()
+        uncached = []
+        with self._cache_lock:
+            for p in dict.fromkeys(pmids):
+                cached = self._pmcid_cache.get((p, gkey), _UNSET)
+                if cached is not _UNSET:
+                    result[p] = cached
+                else:
+                    uncached.append(p)
+
         # Batch up to 200 per request
-        for i in range(0, len(pmids), 200):
-            batch = pmids[i:i + 200]
+        for i in range(0, len(uncached), 200):
+            batch = uncached[i:i + 200]
             try:
                 r = self._request_with_retry("GET", self.IDCONV_URL, params={
                     "tool": "paintomics4", "email": AI_PUBMED_EMAIL,
@@ -279,18 +326,21 @@ class PubMedClient:
                 })
                 r.raise_for_status()
                 data = r.json()
-                for rec in data.get("records", []):
-                    # The converter answers "pmid" as a JSON *number*. The
-                    # result dict is keyed by the caller's string PMIDs, so an
-                    # unconverted assignment added an integer key beside the
-                    # string key it was meant to update -- and every lookup in
-                    # fetch_papers then found None. Measured effect: 0 papers
-                    # with full text across every AI job ever stored here; the
-                    # whole three-tier fetch below this was unreachable.
-                    pmid = str(rec.get("pmid") or "")
-                    pmcid = rec.get("pmcid")
-                    if pmid and pmcid:
-                        result[pmid] = pmcid
+                with self._cache_lock:
+                    for rec in data.get("records", []):
+                        # The converter answers "pmid" as a JSON *number*. The
+                        # result dict is keyed by the caller's string PMIDs, so an
+                        # unconverted assignment added an integer key beside the
+                        # string key it was meant to update -- and every lookup in
+                        # fetch_papers then found None. Measured effect: 0 papers
+                        # with full text across every AI job ever stored here; the
+                        # whole three-tier fetch below this was unreachable.
+                        pmid = str(rec.get("pmid") or "")
+                        pmcid = rec.get("pmcid")
+                        if pmid and pmcid:
+                            result[pmid] = pmcid
+                    for p in batch:
+                        self._pmcid_cache[(p, gkey)] = result[p]
             except Exception as e:
                 logger.warning(f"PMID->PMCID conversion failed for batch: {e}")
         return result
@@ -383,7 +433,7 @@ class PubMedClient:
         time.sleep(AI_EUROPEPMC_DELAY)
         try:
             url = f"{self.EUROPEPMC_URL}/{pmcid}/fullTextXML"
-            r = self._request_with_retry("GET", url)
+            r = self._request_with_retry("GET", url, max_retries=1, timeout=6)
             if r.status_code == 404:
                 return None
             r.raise_for_status()
@@ -399,59 +449,80 @@ class PubMedClient:
         """
         if not pmids:
             return []
-
-        # Step 1: Fetch base metadata via PubMed abstracts
-        base_papers = self.fetch_abstracts(pmids)
-        if not base_papers:
+        pmids = _filter_ids(pmids)
+        if not pmids:
             return []
+        pmids = list(dict.fromkeys(str(p) for p in pmids))
+        gkey = self._guard_key()
 
-        # Build pmid -> paper lookup
-        paper_map = {}
-        for p in base_papers:
-            p["pmcid"] = None
-            p["full_text_available"] = False
-            p["fetch_tier"] = "abstract_only"
-            p["sections"] = {"abstract": p.get("abstract", "")}
-            p["full_text_char_count"] = len(p.get("abstract", ""))
-            p["authors_short"] = _format_authors_short(p.get("first_author", ""))
-            p["pathways"] = []
-            paper_map[p["pmid"]] = p
+        by_pmid = {}
+        uncached = []
+        with self._cache_lock:
+            for pmid in pmids:
+                hit = self._pmc_cache.get((pmid, gkey))
+                if hit is not None:
+                    by_pmid[pmid] = self._copy_paper(hit)
+                else:
+                    uncached.append(pmid)
 
-        # Step 2: Batch convert PMIDs to PMCIDs
-        pmcid_map = self.convert_pmids_to_pmcids(pmids)
+        if uncached:
+            # Step 1: Fetch base metadata via PubMed abstracts
+            base_papers = self.fetch_abstracts(uncached)
+            if base_papers:
+                # Build pmid -> paper lookup
+                paper_map = {}
+                for p in base_papers:
+                    p["pmcid"] = None
+                    p["full_text_available"] = False
+                    p["fetch_tier"] = "abstract_only"
+                    p["sections"] = {"abstract": p.get("abstract", "")}
+                    p["full_text_char_count"] = len(p.get("abstract", ""))
+                    p["authors_short"] = _format_authors_short(p.get("first_author", ""))
+                    p["pathways"] = []
+                    paper_map[p["pmid"]] = p
 
-        # Step 3: Try to fetch full text for each paper
-        for pmid, paper in paper_map.items():
-            pmcid = pmcid_map.get(pmid)
-            if pmcid:
-                paper["pmcid"] = pmcid
+                # Step 2: Batch convert PMIDs to PMCIDs
+                pmcid_map = self.convert_pmids_to_pmcids(list(paper_map))
 
-            # Tier 1: PMC EFetch (requires PMCID)
-            if pmcid:
-                sections = self.fetch_pmc_full_text(pmcid)
-                if sections:
-                    paper["sections"].update(sections)
-                    paper["full_text_available"] = True
-                    paper["fetch_tier"] = "pmc"
-                    paper["full_text_char_count"] = sum(len(v) for v in paper["sections"].values())
-                    logger.info(f"Paper PMID={pmid}: Tier 1 (PMC EFetch) OK — {len(sections)} sections")
-                    continue
+                # Step 3: Try to fetch full text for each paper
+                for pmid, paper in paper_map.items():
+                    pmcid = pmcid_map.get(pmid)
+                    if pmcid:
+                        paper["pmcid"] = pmcid
 
-            # Tier 2: Europe PMC (also requires PMCID — fullTextXML endpoint uses PMCID)
-            if pmcid:
-                sections = self.fetch_europepmc_full_text(pmcid)
-                if sections:
-                    paper["sections"].update(sections)
-                    paper["full_text_available"] = True
-                    paper["fetch_tier"] = "europepmc"
-                    paper["full_text_char_count"] = sum(len(v) for v in paper["sections"].values())
-                    logger.info(f"Paper PMID={pmid}: Tier 2 (Europe PMC) OK — {len(sections)} sections")
-                    continue
+                    # Tier 1: PMC EFetch (requires PMCID)
+                    if pmcid:
+                        sections = self.fetch_pmc_full_text(pmcid)
+                        if sections:
+                            paper["sections"].update(sections)
+                            paper["full_text_available"] = True
+                            paper["fetch_tier"] = "pmc"
+                            paper["full_text_char_count"] = sum(len(v) for v in paper["sections"].values())
+                            logger.info(f"Paper PMID={pmid}: Tier 1 (PMC EFetch) OK — {len(sections)} sections")
+                            with self._cache_lock:
+                                self._pmc_cache[(str(pmid), gkey)] = self._copy_paper(paper)
+                            by_pmid[str(pmid)] = self._copy_paper(paper)
+                            continue
 
-            # Tier 3: abstract only (already set as default)
-            logger.info(f"Paper PMID={pmid}: Tier 3 (abstract only) — no PMCID or full text unavailable")
+                    # Tier 2: Europe PMC (also requires PMCID — fullTextXML endpoint uses PMCID)
+                    if pmcid:
+                        sections = self.fetch_europepmc_full_text(pmcid)
+                        if sections:
+                            paper["sections"].update(sections)
+                            paper["full_text_available"] = True
+                            paper["fetch_tier"] = "europepmc"
+                            paper["full_text_char_count"] = sum(len(v) for v in paper["sections"].values())
+                            logger.info(f"Paper PMID={pmid}: Tier 2 (Europe PMC) OK — {len(sections)} sections")
+                            with self._cache_lock:
+                                self._pmc_cache[(str(pmid), gkey)] = self._copy_paper(paper)
+                            by_pmid[str(pmid)] = self._copy_paper(paper)
+                            continue
 
-        return list(paper_map.values())
+                    # Tier 3: abstract only (not cached in _pmc_cache so transient full-text failures can retry)
+                    logger.info(f"Paper PMID={pmid}: Tier 3 (abstract only) — no PMCID or full text unavailable")
+                    by_pmid[str(pmid)] = self._copy_paper(paper)
+
+        return [by_pmid[p] for p in pmids if p in by_pmid]
 
 
 def _inline_text(element):

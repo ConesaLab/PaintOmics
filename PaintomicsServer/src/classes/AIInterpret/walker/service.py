@@ -10,6 +10,8 @@ walks a few steps from a gene the user names with no model at all
 """
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import json
 import logging
 import os
@@ -25,6 +27,7 @@ from src.classes.AIInterpret.walker import anchor as anchor_mod
 from src.classes.AIInterpret.walker import card as card_mod
 from src.classes.AIInterpret.walker import direction as direction_mod
 from src.classes.AIInterpret.walker import heat as heat_mod
+from src.classes.AIInterpret.walker import literature
 from src.classes.AIInterpret.walker import null as null_mod
 from src.classes.AIInterpret.walker import tiers
 from src.classes.AIInterpret.walker import narrate as narrate_mod
@@ -577,7 +580,8 @@ def run(job, job_id, scope, policy="greedy", data_dir=None, writer=True, use_mon
     client = llm_client() if policy == "model" else None
     t0 = time.time()
     report("card", "Reading the experiment design")
-    aliases = anchor_mod.alias_map(org_dir_for(job, data_dir))
+    org_dir = org_dir_for(job, data_dir)
+    aliases = anchor_mod.alias_map(org_dir)
     card = design_card(job, card_mod.labels_by_omic(job), policy, client, card_override, aliases)
     timings["card"] = round(time.time() - t0, 1)
     halt_if_cancelled()
@@ -587,6 +591,7 @@ def run(job, job_id, scope, policy="greedy", data_dir=None, writer=True, use_mon
     if permutation is not None:
         ov = null_mod.permute_flags(graph, ov, random.Random(permutation))
         checks["permutation"] = permutation
+    anchor_mod.infer_anchor_direction(anchor, ov)
     timings["build"] = round(time.time() - t0, 1)
     checks["anchor"] = anchor
     # A walk seeds on relevant measured nodes. Without one it cannot start,
@@ -629,7 +634,8 @@ def run(job, job_id, scope, policy="greedy", data_dir=None, writer=True, use_mon
     model_used = "none (scripted %s policy)" % policy
     if policy == "model":
         walker, statements, dropped, results, papers = _model_walk(
-            walker, tag, card, card_text, client, writer, report, halt_if_cancelled, cancelled, timings, checks)
+            walker, tag, card, card_text, client, writer, report, halt_if_cancelled, cancelled, timings, checks,
+            org_dir=org_dir)
         model_used = AI_PROVIDERS[AI_LLM_PROVIDER]["model"]
     else:
         walker.on_turn = on_turn
@@ -682,7 +688,7 @@ def artifact_gate(walker):
 
 
 def _model_walk(walker, tag, card, card_text, client, writer, report, halt_if_cancelled, cancelled, timings,
-                checks):
+                checks, org_dir=None):
     """The model walk (walker/parallel.py), then the checks and the Narrator,
     inside the scope's time budget. Returns (walker, statements, dropped,
     results, papers)."""
@@ -703,6 +709,7 @@ def _model_walk(walker, tag, card, card_text, client, writer, report, halt_if_ca
     gates = checks["gates"]
     anchor = walker.anchor
     card_ctx = {"organism": card.get("organism"), "system": card.get("system")}
+    pubmed = PubMedClient()
 
     def preview(merged):
         report("walk", "Walking: %s" % merged.counts_line(), merged)
@@ -742,8 +749,8 @@ def _model_walk(walker, tag, card, card_text, client, writer, report, halt_if_ca
                               run_deadline - SENSE_MIN_SECONDS - DIRECTION_MIN_SECONDS
                               - narrate_reserve(parallel.expected_statements(merged, plan)))
         written = await parallel.write_in_parallel(
-            merged, card_text, PubMedClient(), client, plan, writer_deadline, cancelled,
-            lambda detail: report("writer", detail, merged), card_ctx=card_ctx)
+            merged, card_text, pubmed, client, plan, writer_deadline, cancelled,
+            lambda detail: report("writer", detail, merged), card_ctx=card_ctx, org_dir=org_dir)
         timings["writer"] = round(time.time() - t0, 1)
         return merged, written
 
@@ -782,7 +789,7 @@ def _model_walk(walker, tag, card, card_text, client, writer, report, halt_if_ca
         t0 = time.time()
         try:
             _direction_pass(client, card_text, chain, statements, dropped, walker, store, read, checks,
-                            deadline=direction_deadline)
+                            deadline=direction_deadline, pubmed=pubmed, client_for_papers=client)
         except Exception:                                             # noqa: BLE001
             logger.warning("[walker] the direction check failed", exc_info=True)
             gates["direction"] = {"pass": True, "not_applicable": True, "why": "the direction check could not run"}
@@ -801,7 +808,7 @@ def _model_walk(walker, tag, card, card_text, client, writer, report, halt_if_ca
         t0 = time.time()
         try:
             _sense_pass(client, card_text, chain, statements, dropped, walker, store, read, checks,
-                        deadline=sense_deadline, card=card)
+                        deadline=sense_deadline, card=card, pubmed=pubmed, client_for_papers=client)
         except Exception:                                             # noqa: BLE001
             # A malformed model answer drops this stage, not the walk: the
             # statements it rewrote are set aside, the rest stay as the Writers
@@ -815,6 +822,8 @@ def _model_walk(walker, tag, card, card_text, client, writer, report, halt_if_ca
         timings["sense"] = round(time.time() - t0, 1)
     elif statements:
         checks["sense"] = "skipped: the time budget was spent"
+    if checks.get("paper_agent") is not None:
+        checks["paper_agent"]["checked"] = store.checks
     halt_if_cancelled()
     scope_name = "The whole network" if tag == "network" else walker.network.pathway_name(tag)
     # Entered on a call's worth whatever the section's size: a draft that
@@ -908,7 +917,34 @@ def _left(deadline):
     return None if deadline is None else deadline - time.time()
 
 
-def _rewrite_and_recheck(client, card_text, chain, failing, notes, walker, store, read, deadline=None):
+def _run_async(coro):
+    """Run ``coro`` on a fresh event loop, using a worker thread if called
+    from inside an already-running event loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(asyncio.run, coro).result()
+
+
+def _check_rewrite_citation(store, client_for_papers, pubmed, ref, claim, deadline, sentence):
+    """Run a single paper-agent check for a rewritten statement whose
+    citation missed the LiteratureStore cache."""
+    async def _ask():
+        return await literature.check_citation(
+            store, client_for_papers, pubmed, ref, claim, asyncio.Semaphore(1), deadline,
+            sentence=sentence, stop_event=threading.Event())
+
+    try:
+        return _run_async(_ask())
+    except Exception:                                                 # noqa: BLE001
+        logger.warning("[walker] rewrite citation re-check for [%s] failed", ref, exc_info=True)
+        return None
+
+
+def _rewrite_and_recheck(client, card_text, chain, failing, notes, walker, store, read, deadline=None,
+                         pubmed=None, client_for_papers=None):
     """One rewrite of the failing statements, re-verified by code and with
     every citation checked against the paper agents' verdicts. ``notes`` is
     {n: {field: note}}; returns {n: [problems]} for the rewritten statements.
@@ -929,7 +965,11 @@ def _rewrite_and_recheck(client, card_text, chain, failing, notes, walker, store
         # A rewrite may not bring in a citation no paper agent confirmed.
         evidence = []
         for ref, claim in verify.citation_pairs(s):
-            verdict = store.verdict(ref, claim, " ".join(verify.citing_sentences(s, ref))) or store.verdict(ref, claim)
+            sentence = " ".join(verify.citing_sentences(s, ref))
+            verdict = store.verdict(ref, claim, sentence) or store.verdict(ref, claim)
+            if (verdict is None and client_for_papers is not None and pubmed is not None
+                    and hasattr(store, "full_text") and not _due(deadline)):
+                verdict = _check_rewrite_citation(store, client_for_papers, pubmed, ref, claim, deadline, sentence)
             if verdict and verdict.get("supported"):
                 evidence.append({"ref": ref, "claim": claim, "quote": verdict["quote"],
                                  "section": verdict["section"], "full_text": verdict.get("full_text")})
@@ -944,7 +984,8 @@ def _rewrite_and_recheck(client, card_text, chain, failing, notes, walker, store
     return problems
 
 
-def _direction_pass(client, card_text, chain, statements, dropped, walker, store, read, checks, deadline=None):
+def _direction_pass(client, card_text, chain, statements, dropped, walker, store, read, checks, deadline=None,
+                    pubmed=None, client_for_papers=None):
     """Check 3 on the kept statements: objections go back to the Writer once,
     then the statement drops. Fills checks["gates"]["direction"]."""
     verdicts, objections = direction_mod.direction_check(client, statements, walker, deadline=deadline)
@@ -962,7 +1003,8 @@ def _direction_pass(client, card_text, chain, statements, dropped, walker, store
                     genes.setdefault(v.get("gene"), []).extend(v.get("objections") or [])
         problems = _rewrite_and_recheck(client, card_text, chain, failing,
                                         {s["n"]: {"direction": "; ".join(objections[s["n"]])} for s in failing},
-                                        walker, store, read, deadline=deadline)
+                                        walker, store, read, deadline=deadline,
+                                        pubmed=pubmed, client_for_papers=client_for_papers)
         again, again_objections = direction_mod.direction_check(client, failing, walker, deadline=deadline)
         _refresh_direction(failing, again, verdicts)
         for s in failing:
@@ -998,7 +1040,7 @@ def _refresh_direction(failing, again, verdicts):
 
 
 def _sense_pass(client, card_text, chain, statements, dropped, walker, store, read, checks, deadline=None,
-                card=None):
+                card=None, pubmed=None, client_for_papers=None):
     # Each call gives up by `deadline`: a rate-limited sense check that slept
     # through its retries used to take the time the Narrator was promised.
     verdicts = None if _due(deadline) else sense_mod.sense_check(client, card_text, statements, chain,
@@ -1016,7 +1058,7 @@ def _sense_pass(client, card_text, chain, statements, dropped, walker, store, re
     problems = _rewrite_and_recheck(
         client, card_text, chain, failing,
         {s["n"]: {k: verdicts[s["n"]][k]["note"] for k in sense_mod.failed_fields(s["sense"])} for s in failing},
-        walker, store, read, deadline=deadline)
+        walker, store, read, deadline=deadline, pubmed=pubmed, client_for_papers=client_for_papers)
     # Unasked, each failing statement keeps the verdict it failed and drops.
     again = {} if _due(deadline) else sense_mod.sense_check(client, card_text, failing, chain,
                                                             budget_seconds=_left(deadline), card=card) or {}
@@ -1187,8 +1229,20 @@ def _narrate(client, card_text, chain, statements, dropped, walker, papers, tag,
                 checks[key] = checks.get(key, 0) + n
         title_gate["fallback"] = effects.get("fallback", False)
 
+    chain_record = walker.record()["chain"] if walker is not None else []
+    narrate_kept = []
+    for s in statements:
+        item = dict(s)
+        item["tier"] = s.get("tier") or (tiers.statement_tier(s, chain_record) if chain_record else "association")
+        item["near_anchor"] = (tiers._near_anchor(s, walker, anchor)
+                               if (walker is not None and anchor and hasattr(walker, "network")) else False)
+        if walker is not None and hasattr(walker, "label"):
+            item["_genes"] = sorted(walker.label(n) for n in tiers._statement_nodes(s, walker))
+        narrate_kept.append(item)
+
     try:
-        results = narrate_mod.narrate(client, card_text, statements, chain, papers_text, words, deadline=deadline)
+        results = narrate_mod.narrate(client, card_text, narrate_kept, chain, papers_text, words,
+                                      deadline=deadline, anchor=anchor)
     except (narrate_mod.OutOfTime, narrate_mod.Unanswered) as exc:
         # Not "no results": the page would say the section failed its checks.
         checks["results"] = [_no_results_reason(exc)]
@@ -1207,9 +1261,9 @@ def _narrate(client, card_text, chain, statements, dropped, walker, papers, tag,
     if (problems or title_problems) and results is not None and (
             deadline is None or deadline - time.time() >= repair_min_seconds(len(statements))):
         try:
-            repaired = narrate_mod.narrate(client, card_text, statements, chain, papers_text, words,
+            repaired = narrate_mod.narrate(client, card_text, narrate_kept, chain, papers_text, words,
                                            objections=problems + effects["notes"] + title_problems,
-                                           deadline=deadline)
+                                           deadline=deadline, anchor=anchor)
             repaired_problems, repaired_title, repaired_effects = checked(repaired)
             if len(repaired_problems) > len(problems):
                 # The repair is further from passing than the draft, both

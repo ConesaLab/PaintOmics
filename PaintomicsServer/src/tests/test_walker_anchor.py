@@ -223,5 +223,57 @@ class AnchorTest(unittest.TestCase):
         self.assertEqual(hood, {"g:5", "g:3", "g:4", "g:2", "g:1"})
 
 
+
+    def test_infer_anchor_direction_from_data_when_unknown(self):
+        ov = ov_mod.Overlay()
+        ov.layers["g:1"] = [
+            {"omic": "Gene expression", "member": "Aaa", "relevant": True,
+             "values": [0.2, 2.4, 0.001], "text": "", "significance": [2], "signed": [0, 1]},
+        ]
+        ov.layers["g:2"] = [
+            {"omic": "Gene expression", "member": "Bbb", "relevant": True,
+             "values": [-2.1, 0.5], "text": "", "significance": [], "signed": [0, 1]},
+        ]
+        ov.layers["g:3"] = [
+            {"omic": "Gene expression", "member": "Ccc", "relevant": True,
+             "values": [0.4, -0.9], "text": "", "significance": [], "signed": [0, 1]},
+        ]
+        ov.layers["g:4"] = [
+            {"omic": "Gene expression", "member": "Ddd", "relevant": False,
+             "values": [3.5], "text": "", "significance": [], "signed": [0]},
+        ]
+        ov.layers["g:5"] = [
+            {"omic": "Stats", "member": "Eee", "relevant": True,
+             "values": [1e-6], "text": "", "significance": [0], "signed": []},
+        ]
+        a1 = anchor_mod.infer_anchor_direction({"gene": "Aaa", "node": "g:1", "direction": "unknown"}, ov)
+        self.assertEqual(a1["direction"], "up")
+        self.assertEqual(a1["direction_source"], "data")
+
+        a2 = anchor_mod.infer_anchor_direction({"gene": "Bbb", "node": "g:2", "direction": ""}, ov)
+        self.assertEqual(a2["direction"], "down")
+        self.assertEqual(a2["direction_source"], "data")
+
+        # Below magnitude threshold (< 1.0), non-relevant only, p-value only, missing node, or already known
+        a3 = anchor_mod.infer_anchor_direction({"gene": "Ccc", "node": "g:3", "direction": "unknown"}, ov)
+        self.assertEqual(a3["direction"], "unknown")
+        self.assertNotIn("direction_source", a3)
+
+        a4 = anchor_mod.infer_anchor_direction({"gene": "Ddd", "node": "g:4", "direction": "unknown"}, ov)
+        self.assertEqual(a4["direction"], "unknown")
+
+        a5 = anchor_mod.infer_anchor_direction({"gene": "Eee", "node": "g:5", "direction": "unknown"}, ov)
+        self.assertEqual(a5["direction"], "unknown")
+
+        a6 = anchor_mod.infer_anchor_direction({"gene": "Zzz", "node": "g:999", "direction": "unknown"}, ov)
+        self.assertEqual(a6["direction"], "unknown")
+
+        a7 = anchor_mod.infer_anchor_direction({"gene": "Aaa", "node": "g:1", "direction": "down"}, ov)
+        self.assertEqual(a7["direction"], "down")
+        self.assertNotIn("direction_source", a7)
+
+        self.assertIsNone(anchor_mod.infer_anchor_direction(None, ov))
+
+
 if __name__ == "__main__":
     unittest.main()
