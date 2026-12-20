@@ -35,7 +35,7 @@ sys.path.insert(0, SERVER_ROOT)
 
 from src.tests.test_release_hygiene import _execTemplate  # noqa: E402
 
-MODEL = "deepseek-ai/DeepSeek-V4-Flash-0731"
+MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 ALIAS = "default/llm"
 
 TEMPLATE = os.path.join(SERVER_ROOT, "src", "resources", "example_serverconf.py")

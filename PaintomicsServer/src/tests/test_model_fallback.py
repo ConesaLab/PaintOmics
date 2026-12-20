@@ -169,6 +169,15 @@ class Ladder(unittest.TestCase):
             err = requests.exceptions.HTTPError()
             err.response = _Plain(status=status)
             self.assertIs(mf.falls_back(err), expected, status)
+        # LiteLLM answers a retired model id with HTTP 400 + "Invalid model name".
+        retired = requests.exceptions.HTTPError("400 Client Error")
+        retired.response = _Plain(
+            '{"error":{"message":"/chat/completions: Invalid model name passed in model=x"}}',
+            status=400)
+        self.assertTrue(mf.falls_back(retired))
+        bad_req = requests.exceptions.HTTPError("400 Client Error")
+        bad_req.response = _Plain('{"error":{"message":"context_length_exceeded"}}', status=400)
+        self.assertFalse(mf.falls_back(bad_req))
 
 
 class CompleteFallsBack(unittest.TestCase):
@@ -238,6 +247,25 @@ class CompleteFallsBack(unittest.TestCase):
         self.assertEqual(g.models, [PRIMARY])
         self.assertFalse(mf.is_down(PROVIDER["api_base"], PRIMARY))
 
+    def test_a_retired_model_400_falls_back_without_demoting_schema(self):
+        def retired(payload, stream):
+            return _Plain(
+                '{"error":{"message":"/chat/completions: Invalid model name passed in model='
+                + payload["model"] + '"}}',
+                status=400)
+
+        with lc._SCHEMA_SUPPORT_LOCK:
+            lc._SCHEMA_SUPPORT.pop(PROVIDER["api_base"], None)
+        with _Gateway({PRIMARY: retired, SECOND: _answers('{"ok": true}')}) as g:
+            client = lc.LLMClient(PROVIDER)
+            out = self._ask(client, response_format={"type": "json_schema"})
+        self.assertEqual(out, '{"ok": true}')
+        self.assertEqual(g.models, [PRIMARY, SECOND])
+        self.assertEqual(client.model_used, SECOND)
+        self.assertTrue(mf.is_down(PROVIDER["api_base"], PRIMARY))
+        self.assertTrue(client.supports_schema(),
+                        "an unknown model 400 must not demote response_format")
+
     def test_a_streamed_request_that_fails_is_not_retried_streamed_again(self):
         with _Gateway({PRIMARY: _http(500), SECOND: _answers("two")}) as g:
             client = lc.LLMClient(PROVIDER)
@@ -306,6 +334,8 @@ class SdkShimFallsBack(unittest.TestCase):
         self.provider["api_key"] = self.provider.get("api_key") or "test-key"
         agent._sdk_configured = False
         mf.reset()
+        with agent._REQUIRED_TOOL_LOCK:
+            agent._REQUIRED_TOOL_UNSUPPORTED.clear()
         self.client = agent._build_client()
         self.sleeps = []
         self._real_sleep = asyncio.sleep
@@ -323,6 +353,8 @@ class SdkShimFallsBack(unittest.TestCase):
             self.provider["fallback_models"] = fallbacks
         self.provider["api_key"] = key
         mf.reset()
+        with self.agent._REQUIRED_TOOL_LOCK:
+            self.agent._REQUIRED_TOOL_UNSUPPORTED.clear()
 
     def test_a_500_on_the_pinned_model_switches_at_once(self):
         import openai, httpx
@@ -365,6 +397,82 @@ class SdkShimFallsBack(unittest.TestCase):
         asyncio.run(self.client.chat.completions.create(model=self.provider["model"], messages=[]))
         self.assertEqual(seen, [self.provider["model"]] * 2)
         self.assertFalse(mf.is_down(self.provider["api_base"], self.provider["model"]))
+
+    def test_a_retired_model_400_switches_at_once(self):
+        import openai, httpx
+        from src.tests.test_ai_sdk_transport import _FakeStream, _chunk
+        seen = []
+
+        async def fake_orig(*args, **kwargs):
+            seen.append(kwargs.get("model"))
+            if kwargs.get("model") == self.provider["model"]:
+                resp = httpx.Response(400, request=httpx.Request("POST", "http://x"))
+                raise openai.BadRequestError(
+                    "Invalid model name passed in model=" + self.provider["model"],
+                    response=resp, body={"error": {"message": "Invalid model name"}})
+            return _FakeStream([_chunk(delta={"content": "ok"}, finish_reason="stop")])
+        self.client.chat.completions._pa_orig_create = fake_orig
+
+        done = asyncio.run(self.client.chat.completions.create(
+            model=self.provider["model"], messages=[]))
+        self.assertEqual(done.choices[0].message.content, "ok")
+        self.assertEqual(seen, [self.provider["model"], "spare/model"])
+        self.assertEqual(self.sleeps, [])
+        self.assertTrue(mf.is_down(self.provider["api_base"], self.provider["model"]))
+
+    def test_required_tool_choice_stream_500_demotes_to_auto_and_remembers(self):
+        import openai, httpx
+        from src.tests.test_ai_sdk_transport import _FakeStream, _chunk
+        seen = []
+
+        async def fake_orig(*args, **kwargs):
+            seen.append((kwargs.get("model"), kwargs.get("tool_choice")))
+            if kwargs.get("tool_choice") == "required":
+                raise openai.APIError(
+                    "litellm.InternalServerError: Hosted_vllmException - Internal server error",
+                    request=httpx.Request("POST", "http://x"),
+                    body={"code": "500", "type": "internal_server_error"})
+            return _FakeStream([_chunk(delta={"content": "ok"}, finish_reason="stop")])
+        self.client.chat.completions._pa_orig_create = fake_orig
+
+        done = asyncio.run(self.client.chat.completions.create(
+            model=self.provider["model"], messages=[], tool_choice="required"))
+        self.assertEqual(done.choices[0].message.content, "ok")
+        self.assertEqual(seen, [(self.provider["model"], "required"),
+                                (self.provider["model"], "auto")])
+        self.assertFalse(mf.is_down(self.provider["api_base"], self.provider["model"]))
+
+        # Later turns on this model skip "required" and ask "auto" directly.
+        seen.clear()
+        asyncio.run(self.client.chat.completions.create(
+            model=self.provider["model"], messages=[], tool_choice="required"))
+        self.assertEqual(seen, [(self.provider["model"], "auto")])
+
+    def test_required_tool_choice_500_falls_back_when_auto_also_fails(self):
+        import openai, httpx
+        from src.tests.test_ai_sdk_transport import _FakeStream, _chunk
+        seen = []
+
+        async def fake_orig(*args, **kwargs):
+            seen.append((kwargs.get("model"), kwargs.get("tool_choice")))
+            if kwargs.get("model") == self.provider["model"]:
+                resp = httpx.Response(500, request=httpx.Request("POST", "http://x"))
+                raise openai.InternalServerError("backend down", response=resp, body=None)
+            return _FakeStream([_chunk(delta={"content": "spare"}, finish_reason="stop")])
+        self.client.chat.completions._pa_orig_create = fake_orig
+
+        done = asyncio.run(self.client.chat.completions.create(
+            model=self.provider["model"], messages=[], tool_choice="required"))
+        self.assertEqual(done.choices[0].message.content, "spare")
+        self.assertEqual(seen, [
+            (self.provider["model"], "required"),
+            (self.provider["model"], "auto"),
+            ("spare/model", "required"),
+        ])
+        self.assertTrue(mf.is_down(self.provider["api_base"], self.provider["model"]))
+        with self.agent._REQUIRED_TOOL_LOCK:
+            self.assertNotIn((self.provider["api_base"], self.provider["model"]),
+                             self.agent._REQUIRED_TOOL_UNSUPPORTED)
 
 
 # ---------------------------------------------------------------------------

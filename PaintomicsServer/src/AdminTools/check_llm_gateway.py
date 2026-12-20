@@ -50,7 +50,7 @@ if SERVER_ROOT not in sys.path:
 # with no serverconf.py at all. Kept minimal on purpose: a provider that is not
 # here is configured through serverconf, where it belongs.
 _ENV_DEFAULTS = {
-    "csic": ("https://llm.iiia.es/v1", "deepseek-ai/DeepSeek-V4-Flash-0731"),
+    "csic": ("https://llm.iiia.es/v1", "deepseek-ai/DeepSeek-V4.1-Flash-1214"),
     "dashscope": ("https://coding-intl.dashscope.aliyuncs.com/v1", "qwen3.5-plus"),
     "openrouter": ("https://openrouter.ai/api/v1", "anthropic/claude-3.5-sonnet"),
 }

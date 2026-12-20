@@ -305,9 +305,9 @@ jobs:
         id: review
         env:
           ANTHROPIC_BASE_URL: https://llm.iiia.es
-          ANTHROPIC_DEFAULT_HAIKU_MODEL: deepseek-ai/DeepSeek-V4-Flash-0731
-          ANTHROPIC_DEFAULT_SONNET_MODEL: deepseek-ai/DeepSeek-V4-Flash-0731
-          ANTHROPIC_DEFAULT_OPUS_MODEL: deepseek-ai/DeepSeek-V4-Flash-0731
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: deepseek-ai/DeepSeek-V4.1-Flash-1214
+          ANTHROPIC_DEFAULT_SONNET_MODEL: deepseek-ai/DeepSeek-V4.1-Flash-1214
+          ANTHROPIC_DEFAULT_OPUS_MODEL: deepseek-ai/DeepSeek-V4.1-Flash-1214
           # Same reason as the primary job: a subagent launched into the
           # background dies with the non-interactive session that spawned it.
           CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
@@ -321,7 +321,7 @@ jobs:
           plugins: "code-review@claude-code-plugins"
           prompt: "/code-review:code-review --comment ${{ github.repository }}/pull/${{ github.event.pull_request.number }}"
           claude_args: >-
-            --model deepseek-ai/DeepSeek-V4-Flash-0731
+            --model deepseek-ai/DeepSeek-V4.1-Flash-1214
             --allowedTools "${{ env.REVIEW_TOOLS }}"
 
       - name: Did a review actually happen

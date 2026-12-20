@@ -240,7 +240,7 @@ AI_PROVIDERS = {
         # Pin a dated snapshot rather than the "default/llm" alias: the service
         # asks scientific users to name an explicit model for reproducibility,
         # and an alias can be repointed under a running deployment.
-        "model": os.getenv("AI_CSIC_MODEL", "deepseek-ai/DeepSeek-V4-Flash-0731"),
+        "model": os.getenv("AI_CSIC_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash-1214"),
         # Asked, in order, when the pinned model is not being served (a 5xx,
         # a dead backend, a timeout -- never a 4xx that every model would
         # answer alike). "default/llm" is the gateway's own alias, which its

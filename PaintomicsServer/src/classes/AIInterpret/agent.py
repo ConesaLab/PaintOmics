@@ -98,6 +98,14 @@ _CONFIGURE_LOCK = threading.Lock()
 # _model forgets every closed loop's entry, which the weak key alone cannot
 # (_forget_closed_loops).
 _LOOP_MODELS = weakref.WeakKeyDictionary()
+# Models whose backend rejects tool_choice="required" (e.g. CSIC's vLLM for
+# DeepSeek-V4.1-Flash-1214 answers a "required" turn with a mid-stream
+# Hosted_vllmException 500 while "auto" works cleanly). Optimistic until
+# proven: the first failed "required" call probes the same model once with
+# "auto", and only if "auto" answers is (api_base, model) remembered here so
+# every later turn skips the 500.
+_REQUIRED_TOOL_UNSUPPORTED = set()
+_REQUIRED_TOOL_LOCK = threading.Lock()
 _LOOP_MODELS_LOCK = threading.Lock()
 
 
@@ -336,9 +344,43 @@ def _build_client():
     # outlives its upstream budget, and it is exactly as transient as a 5xx.
     _RETRY_STATUSES = {408, 409}
 
+    def _is_stream_server_error(e):
+        """A mid-stream SSE error chunk (HTTP 200 followed by data: {"error":
+        {"code": "500", "type": "internal_server_error", ...}}) surfaces as a
+        bare openai.APIError, not InternalServerError."""
+        if type(e) is not _oai.APIError:
+            return False
+        code = str(getattr(e, "code", "") or "")
+        etype = str(getattr(e, "type", "") or "").lower()
+        if code.startswith("5") or "server_error" in etype:
+            return True
+        body = getattr(e, "body", None)
+        if isinstance(body, dict):
+            bcode = str(body.get("code") or "")
+            btype = str(body.get("type") or "").lower()
+            if bcode.startswith("5") or "server_error" in btype:
+                return True
+        return "internalservererror" in str(e).lower()
+
+    def _required_tool_rejected(e, sent):
+        """True when a tool_choice='required' call failed in a way that could
+        mean the backend does not implement 'required' (5xx, mid-stream 500, or
+        a 400 naming tool_choice -- never an unknown model name or 429)."""
+        if sent.get("tool_choice") != "required":
+            return False
+        if model_fallback.is_unknown_model_error(e):
+            return False
+        if isinstance(e, _oai.InternalServerError) or _is_stream_server_error(e):
+            return True
+        if isinstance(e, _oai.BadRequestError) and "tool_choice" in str(e).lower():
+            return True
+        return False
+
     def _transient(e):
         if isinstance(e, (_oai.InternalServerError, _oai.APIConnectionError,
                           _oai.APITimeoutError, _oai.RateLimitError)):
+            return True
+        if _is_stream_server_error(e):
             return True
         if isinstance(e, _TRANSPORT_ERRORS + (_EmptyStream,)):
             # Raised while *iterating* a stream (openai wraps only the initial
@@ -379,12 +421,20 @@ def _build_client():
     ladder = model_fallback.candidates(provider, AI_LLM_PROVIDER)
 
     def _route(kwargs):
-        """A model in cooldown is replaced before the call goes out."""
+        """A model in cooldown is replaced before the call goes out, and a
+        model already known to reject tool_choice='required' asks 'auto'."""
         asked = kwargs.get("model")
-        if asked not in ladder:
-            return kwargs
-        head = model_fallback.ordered(api_base, ladder)[0]
-        return kwargs if head == asked else dict(kwargs, model=head)
+        out = kwargs
+        if asked in ladder:
+            head = model_fallback.ordered(api_base, ladder)[0]
+            if head != asked:
+                out = dict(out, model=head)
+        if out.get("tool_choice") == "required":
+            with _REQUIRED_TOOL_LOCK:
+                unsupported = (api_base, out.get("model")) in _REQUIRED_TOOL_UNSUPPORTED
+            if unsupported:
+                out = dict(out, tool_choice="auto")
+        return out
 
     async def _wait_for_slot():
         """Wait for this gateway's next request slot, shared with LLMClient
@@ -431,6 +481,48 @@ def _build_client():
                 raise
             except (_oai.APIError, *_TRANSPORT_ERRORS, _EmptyStream) as e:
                 pacing.learn(api_base, getattr(getattr(e, "response", None), "headers", None))
+                # A backend that rejects tool_choice="required" (e.g. CSIC's
+                # vLLM for DeepSeek-V4.1-Flash-1214 returns mid-stream 500):
+                # probe once with "auto" on the SAME model before blaming the
+                # model or falling back. Only if "auto" succeeds is this model
+                # remembered so later turns skip the 500; if "auto" also fails,
+                # the original error goes through retry / model fallback below.
+                if _required_tool_rejected(e, sent):
+                    try:
+                        await _wait_for_slot()
+                        auto_sent = dict(sent, tool_choice="auto")
+                        result = await _issue(*args, **auto_sent)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:                                 # noqa: BLE001
+                        pass
+                    else:
+                        with _REQUIRED_TOOL_LOCK:
+                            _REQUIRED_TOOL_UNSUPPORTED.add((api_base, sent.get("model")))
+                        logger.warning(
+                            "SDK transport: %s at %s rejected tool_choice='required' (%s); "
+                            "using tool_choice='auto' for this model for the rest of this process",
+                            sent.get("model"), api_base, type(e).__name__)
+                        model_fallback.mark_up(api_base, sent.get("model"))
+                        if isinstance(result, ChatCompletion):
+                            try:
+                                _log_context(auto_sent, result)
+                            except Exception:                         # noqa: BLE001
+                                logger.debug("[AI context] could not log this completion", exc_info=True)
+                        return result
+                # A retired/unknown model name (LiteLLM HTTP 400 "Invalid model
+                # name" or HTTP 404): never retry the same model; switch rung.
+                if isinstance(e, _oai.NotFoundError) or model_fallback.is_unknown_model_error(e):
+                    if sent.get("model") in ladder:
+                        model_fallback.mark_down(api_base, sent.get("model"), e)
+                        alternatives = [m for m in ladder
+                                        if not model_fallback.is_down(api_base, m)]
+                        if alternatives:
+                            logger.warning("SDK transport switching model %s -> %s after %s (model not served)",
+                                           sent.get("model"), alternatives[0], type(e).__name__)
+                            kwargs = dict(kwargs, model=alternatives[0])
+                            continue
+                    raise
                 if not _transient(e):
                     raise
                 attempt += 1
