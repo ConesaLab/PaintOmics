@@ -13,9 +13,11 @@ from AI_<PROVIDER>_FALLBACK_MODELS; the CSIC default is the operator's
 `default/llm` alias, which they keep pointed at a working model). Both
 transports -- LLMClient and the Agents SDK shim -- ask the configured model
 first and move down the list when a call fails in a way that says "this
-model is not being served": a 5xx, a connection error, a timeout, a 404. A
-4xx that would fail every model alike (auth, a bad request) is never a
-reason to switch, and neither is a 429: the key is throttled, not the model.
+model is not being served": a 5xx, a connection error, a timeout, a 404, or
+a 400 whose body names an invalid/unknown model (how LiteLLM answers once a
+pinned snapshot is retired). A 4xx that would fail every model alike (auth,
+a bad request, context window) is never a reason to switch, and neither is a
+429: the key is throttled, not the model.
 
 A model that failed that way is remembered as down for COOLDOWN_SECONDS, so
 the next hundred calls of an interpretation run go straight to what works
@@ -31,6 +33,7 @@ result can say which one wrote it.
 """
 import logging
 import os
+import re
 import threading
 import time
 
@@ -125,6 +128,35 @@ def ordered(api_base, models):
     return up + down
 
 
+_UNKNOWN_MODEL_RE = re.compile(
+    r"invalid model name|model[_ ]not[_ ]found|unknown model|"
+    r"model\s+['\"`]?\S+['\"`]?\s+(?:does not exist|not found|is not (?:available|supported))",
+    re.I,
+)
+
+
+def is_unknown_model_error(exc):
+    """True when the gateway rejected the model id itself -- e.g. LiteLLM
+    returns HTTP 400 'Invalid model name passed in model=...' once a pinned
+    snapshot is retired. Never matches generic 400s (bad schema, context
+    window, auth) or 429s."""
+    status = getattr(exc, "status_code", None)
+    response = getattr(exc, "response", None)
+    if status is None and response is not None:
+        status = getattr(response, "status_code", None)
+    if status not in (400, 404):
+        return False
+    parts = [str(exc)]
+    body = getattr(exc, "body", None)
+    if body is not None:
+        parts.append(str(body))
+    if response is not None:
+        text = getattr(response, "text", None)
+        if isinstance(text, str):
+            parts.append(text)
+    return bool(_UNKNOWN_MODEL_RE.search(" ".join(parts)))
+
+
 def falls_back(exc):
     """Whether this failure means "try another model" rather than "give up".
 
@@ -138,7 +170,7 @@ def falls_back(exc):
         status = getattr(response, "status_code", None)
         if status is None:
             return True
-        return status >= 500 or status == 404
+        return status >= 500 or status == 404 or is_unknown_model_error(exc)
     return False
 
 

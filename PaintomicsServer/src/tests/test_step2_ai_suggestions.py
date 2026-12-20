@@ -221,7 +221,7 @@ const out = {};
         decisions: [{title: "Alanine", keggID: "C00041", tier: "ai",
                      confidence: "high", reason: "mouse"}],
         unresolved: [],
-        model: "deepseek-ai/DeepSeek-V4-Flash-0731"});
+        model: "deepseek-ai/DeepSeek-V4.1-Flash-1214"});
     out.modelLeak = {banner: view.renderAISummary()};
 }
 

@@ -368,6 +368,13 @@ class LLMClient:
                     continue
                 raise
             except requests.exceptions.HTTPError as e:
+                # A retired/unknown model name arrives as HTTP 400 on LiteLLM
+                # ("Invalid model name passed in model=..."). Raise straight
+                # to complete()'s ladder before schema demotion, so a missing
+                # model neither demotes response_format nor retries itself.
+                if model_fallback.is_unknown_model_error(e):
+                    logger.error(f"LLM HTTP {e.response.status_code}: {e.response.text[:500]}")
+                    raise
                 # A 400 while we were asking for a schema is the signature of a
                 # gateway that doesn't implement response_format. Retry once
                 # without it so the caller's text parser can still run, instead
