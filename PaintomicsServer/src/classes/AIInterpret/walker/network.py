@@ -35,6 +35,9 @@ import threading
 import zlib
 from collections import defaultdict
 
+import numpy as np
+from scipy.sparse import csr_matrix
+
 from src.classes.AIInterpret.walker.tiers import CURRENCY
 from src.common.KeggGraph.parser import iter_directory
 
@@ -74,6 +77,7 @@ class Network(object):
         self.symbol_to_kegg = {}
         self.sources = {}                  # pathways read per source, set by build_network
         self._adjacency = None
+        self._csr_cache = None
 
     # ---- construction -------------------------------------------------
     def add_node(self, node_id, label, kind):
@@ -82,6 +86,7 @@ class Network(object):
             self.nodes[node_id] = {"label": label or node_id, "kind": kind,
                                    "pathways": []}
         self._adjacency = None
+        self._csr_cache = None
 
     def add_edge(self, a, b, sign, tag, subtype=""):
         """Add or enrich the directed edge a -> b, and return it (None when an
@@ -104,6 +109,7 @@ class Network(object):
         if subtype and not edge["subtype"]:
             edge["subtype"] = subtype
         self._adjacency = None
+        self._csr_cache = None
         return edge
 
     # ---- queries ------------------------------------------------------
@@ -116,6 +122,33 @@ class Network(object):
                 adj[b].add(a)
             self._adjacency = adj
         return self._adjacency
+
+    def csr_adjacency(self):
+        """Cached undirected CSR adjacency for vectorised heat computation:
+        ``(ids, index, adj_csr, degree)``. Built from deduplicated undirected
+        pairs so mutual directed edges (a, b) and (b, a) count once."""
+        if self._csr_cache is None:
+            ids = tuple(self.nodes)
+            n_nodes = len(ids)
+            index = {v: i for i, v in enumerate(ids)}
+            pairs = set()
+            for a, b in self.edges:
+                i = index.get(a)
+                j = index.get(b)
+                if i is not None and j is not None and i != j:
+                    pairs.add((i, j) if i < j else (j, i))
+            if pairs:
+                arr = np.array(list(pairs), dtype=np.intp)
+                u, v = arr[:, 0], arr[:, 1]
+                row = np.concatenate((u, v))
+                col = np.concatenate((v, u))
+                data = np.ones(len(row), dtype=np.int64)
+                adj_csr = csr_matrix((data, (row, col)), shape=(n_nodes, n_nodes))
+            else:
+                adj_csr = csr_matrix((n_nodes, n_nodes), dtype=np.int64)
+            degree = np.asarray(adj_csr.sum(axis=1)).ravel().astype(np.int64)
+            self._csr_cache = (ids, index, adj_csr, degree)
+        return self._csr_cache
 
     def neighbours(self, node_id):
         return self.adjacency.get(node_id, set())
@@ -180,6 +213,7 @@ class Network(object):
             edge = net.edges[(a, b)] = {"sign": sign, "subtype": subtype, "tags": list(tags)}
             if len(row) > 5 and row[5]:
                 edge["by_tag"] = {tag: list(reading) for tag, reading in row[5].items()}
+        net._csr_cache = None
         return net
 
 

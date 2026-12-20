@@ -1084,6 +1084,73 @@ class RouteTest(unittest.TestCase):
         self.assertIsNone(walk["results"])
         self.assertEqual(walk["results_draft"], dict(draft, summary=""))
 
+    def test_rewrite_recheck_confirms_cache_miss_citation_via_paper_agent(self):
+        import asyncio
+        from unittest import mock
+        from src.classes.AIInterpret.walker import literature
+
+        data_dir = fx.make_data_dir()
+        self.addCleanup(shutil.rmtree, data_dir, True)
+        net = net_mod.build_network("tst", data_dir)
+        graph = net.filter_pathway("KEGG:tst00001")
+        ov = ov_mod.overlay_job(graph, fx.make_job())
+        walker = policies.greedy(Walker(graph, ov, "KEGG:tst00001", params_for("pathway")))
+        leg = walker.record()["chain"][0]
+        node = leg["to"]
+        label = walker.label(node)
+        omic = ov.layers[node][0]["omic"]
+        store = literature.LiteratureStore()
+        passage = "%s directly promotes transcription of downstream targets in mouse pre-B cells." % label
+        ref, _ = store.add({"pmid": "12345678", "title": "%s regulation" % label, "abstract": passage})
+        store.full["12345678"] = [("abstract", passage)]
+        store.stopped.set()  # simulates Stage 4 having finished
+
+        class _Client(object):
+            def complete_json(self, messages, name, *args, **kwargs):
+                if name == "rewrite":
+                    return {"statements": [{"n": 1, "claim": "%s activates targets" % label,
+                                            "prose": "%s moves; %s activates targets [1]." % (label, label),
+                                            "cites": [[label, omic]], "legs": [1],
+                                            "grounded_in": [{"leg": 1, "db": "KEGG"}],
+                                            "beyond": [{"claim": "%s activates targets" % label,
+                                                        "paper": 1, "hypothesis": False}],
+                                            "papers": [1]}]}
+                if name == "citation_check":
+                    return {"supported": True, "section": "abstract", "quote": passage,
+                            "note": "supported", "beyond_passage": False}
+                raise AssertionError(name)
+
+        class _PubMed(object):
+            def fetch_papers(self, pmids):
+                return []
+
+        stmt = {"n": 1, "claim": "old", "prose": "%s moves." % label, "cites": [[label, omic]],
+                "legs": [1], "grounded_in": [{"leg": 1, "db": "KEGG"}], "beyond": [], "papers": [1]}
+        if not ov.layers[node][0]["relevant"]:
+            stmt["prose"] += " (not relevant)"
+
+        # Also test that calling inside a running event loop works via _run_async fallback
+        async def run_inside_loop():
+            return service._rewrite_and_recheck(
+                _Client(), "card", "chain", [dict(stmt)], {1: {"direction": "fix"}},
+                walker, store, {ref}, pubmed=_PubMed(), client_for_papers=_Client())
+
+        failing_stmt = dict(stmt)
+        problems = service._rewrite_and_recheck(
+            _Client(), "card", "chain", [failing_stmt], {1: {"direction": "fix"}},
+            walker, store, {ref}, pubmed=_PubMed(), client_for_papers=_Client())
+        self.assertEqual(problems[1], [])
+        self.assertEqual(len(failing_stmt["evidence"]), 1)
+        self.assertEqual(failing_stmt["evidence"][0]["quote"], passage)
+
+        # Fresh cache-miss check from inside an active asyncio event loop
+        store.verdicts.clear()
+        with mock.patch.object(literature, "check_citation", wraps=literature.check_citation) as wrapped:
+            problems_loop = asyncio.run(run_inside_loop())
+        self.assertEqual(problems_loop[1], [])
+        self.assertEqual(wrapped.call_count, 1)
+
+
     def test_a_walk_that_stopped_writing_progress_is_marked_interrupted(self):
         FakeWalkDAO().save_progress("J1", "network", {"status": "running", "stage": "writer"})
         FakeWalkDAO.store[("J1", "network")]["updatedAt"] = datetime.utcnow() - timedelta(minutes=11)

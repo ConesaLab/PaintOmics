@@ -25,6 +25,7 @@ from agents.models.interface import Model
 from openai.types.responses import ResponseOutputMessage, ResponseOutputText
 
 from src.classes.AIInterpret.agent import _model
+from src.classes.AIInterpret.walker import anchor as anchor_mod
 from src.classes.AIInterpret.walker import literature
 from src.classes.AIInterpret.walker import regulators
 from src.classes.AIInterpret.walker import verify
@@ -51,6 +52,8 @@ TURN_MAX_TOKENS = 4000
 RESEARCH_READS = 2
 RESEARCH_SEARCHES = 3
 RESEARCH_SHARE = 0.6
+PRESEED_MAX = 6
+_PMID_RE = re.compile(r"\b\d{6,9}\b")
 
 
 @dataclass
@@ -76,6 +79,8 @@ class WriterContext:
     trace: list = field(default_factory=list)
     read: set = field(default_factory=set)          # refs opened with read_paper
     to_read: set = field(default_factory=set)       # refs the latest submission cites without reading
+    turns_used: int = 0
+    research_turn_cap: int | None = None
     loop_error: str | None = None                   # the model loop ended on this exception
 
     def __post_init__(self):
@@ -104,12 +109,22 @@ def _abstract(paper):
 
 def research_open(c):
     """Whether search_literature and read_paper are still offered (RESEARCH_*)."""
+    if c.research_turn_cap is not None and c.turns_used >= c.research_turn_cap:
+        return False
     asked = max(1, c.citations)
     if len(c.read) >= RESEARCH_READS * asked or len(c.searches) >= RESEARCH_SEARCHES * asked:
         return False
     if c.deadline is not None and c.started is not None:
         return time.time() < c.started + RESEARCH_SHARE * (c.deadline - c.started)
     return True
+
+
+def _budget_footer(c):
+    asked = max(1, c.citations)
+    closed_note = ("" if research_open(c)
+                   else " — RESEARCH CLOSED: call submit_statements now with your JSON array.")
+    return "budget: %d/%d searches, %d/%d reads%s" % (
+        len(c.searches), RESEARCH_SEARCHES * asked, len(c.read), RESEARCH_READS * asked, closed_note)
 
 
 def _research_enabled(ctx, _agent):
@@ -141,7 +156,7 @@ async def search_literature(ctx: RunContextWrapper[WriterContext], query: str, t
         new = [p for p in pmids if str(p) not in c.store.pmid_to_ref]
         papers = await asyncio.to_thread(c.pubmed.fetch_abstracts, new) if new else []
     except Exception as exc:                                          # noqa: BLE001
-        return "Search failed (%s)." % exc
+        return "Search failed (%s).\n%s" % (exc, _budget_footer(c))
     lines = []
     # In-context papers first, each hit tagged with its organism, system and
     # scope as its MeSH headings give them (check 4).
@@ -158,8 +173,9 @@ async def search_literature(ctx: RunContextWrapper[WriterContext], query: str, t
     c.trace.append({"tool": "search_literature", "query": query, "hits": total, "new": len(lines)})
     logger.debug("[writer] search %r: PubMed matched %d, %d listed", query, total, len(lines))
     if not lines:
-        return "no hits for %r (PubMed matched %d). Broaden the query or word the claim as a hypothesis." % (query, total)
-    return "PubMed matched %d; listed:\n%s" % (total, "\n".join(lines))
+        return "no hits for %r (PubMed matched %d). Broaden the query or word the claim as a hypothesis.\n%s" % (
+            query, total, _budget_footer(c))
+    return "PubMed matched %d; listed:\n%s\n%s" % (total, "\n".join(lines), _budget_footer(c))
 
 
 @function_tool(name_override="read_paper", failure_error_function=_fail("read_paper"),
@@ -167,30 +183,36 @@ async def search_literature(ctx: RunContextWrapper[WriterContext], query: str, t
 async def read_paper(ctx: RunContextWrapper[WriterContext], ref_index: int, section: str) -> str:
     """Read one section (abstract, introduction, results, discussion) of a retrieved paper [N]. The abstract is instant; other sections fetch full text."""
     c = ctx.context
-    paper = c.papers.get(int(ref_index))
+    ref = int(ref_index)
+    paper = c.papers.get(ref)
     if paper is None:
         return "No paper [%s]; cite only indices search_literature returned." % ref_index
-    refused = closed_reading(c, int(ref_index))
+    refused = closed_reading(c, ref)
     if refused:
         return refused
     section = str(section or "abstract").lower()
     if section != "abstract" and not (paper.get("sections") or {}).get(section):
-        try:
-            fetched = await asyncio.to_thread(c.pubmed.fetch_papers, [paper["pmid"]])
-            if fetched:
-                fresh = dict(fetched[0], ref_index=int(ref_index))
-                c.papers[int(ref_index)] = paper = fresh
-        except Exception as exc:                                      # noqa: BLE001
-            return "Full text unavailable (%s); the abstract:\n%s" % (exc, _abstract(paper))
+        sections_list = await c.store.full_text(c.pubmed, ref)
+        if sections_list:
+            sections_dict = dict(paper.get("sections") or {})
+            for sec_name, sec_text in sections_list:
+                sections_dict[sec_name] = sec_text
+            paper["sections"] = sections_dict
     text = (paper.get("sections") or {}).get(section) if section != "abstract" else _abstract(paper)
-    c.read.add(int(ref_index))
-    c.trace.append({"tool": "read_paper", "ref": int(ref_index), "section": section})
-    return "[%d] %s\n%s" % (int(ref_index), section, (text or "(section not available)")[:READ_CHARS])
+    pmid = str(paper.get("pmid", ""))
+    avail_pairs = c.store.full.get(pmid) or literature.paper_sections(paper)
+    avail_names = [name for name, _ in avail_pairs]
+    avail_note = ("(abstract only)" if not avail_names or avail_names == ["abstract"]
+                  else "(available sections: %s)" % ", ".join(avail_names))
+    c.read.add(ref)
+    c.trace.append({"tool": "read_paper", "ref": ref, "section": section})
+    return "[%d] %s %s\n%s\n%s" % (
+        ref, section, avail_note, (text or "(section not available)")[:READ_CHARS], _budget_footer(c))
 
 
 @function_tool(name_override="check_my_citations", failure_error_function=_fail("check_my_citations"))
 async def check_my_citations(ctx: RunContextWrapper[WriterContext], draft: str) -> str:
-    """Which [N] in a draft resolve to a retrieved paper. Check before submitting."""
+    """Optional: verify which [N] in a draft resolve to a retrieved paper (submit_statements already checks every citation automatically)."""
     c = ctx.context
     refs = sorted({int(m) for m in verify.PAPER_RE.findall(str(draft))})
     lines = ["[%d] %s" % (r, "resolves: " + str(c.papers[r].get("title", ""))[:80]
@@ -223,6 +245,12 @@ async def confirm_citations(c, checked):
         if verdict.get("supported"):
             stmt["evidence"].append({"ref": ref, "claim": claim, "quote": verdict["quote"],
                                      "section": verdict["section"], "full_text": verdict.get("full_text")})
+        elif verdict.get("beyond_passage") and verdict.get("quote"):
+            sec = verdict.get("section") or "paper"
+            problems.append("[%d] passage found (%s: %r) does not support the full wording of your sentence "
+                            "(%s). Reword the sentence citing [%d] to state only what that passage says, or "
+                            "word the extra claim as a hypothesis"
+                            % (ref, sec, str(verdict["quote"])[:240], str(verdict.get("why") or "")[:200], ref))
         else:
             problems.append("[%d] does not support %r: %s. Cite a paper whose text states it, word the "
                             "claim as a hypothesis, or say no more than the paper does"
@@ -290,18 +318,123 @@ WRITER_TOOLS = [search_literature, read_paper, check_my_citations, submit_statem
 
 INSTRUCTIONS = """You are a Writer of an Agentic Graph Walk. You receive the design card and one part of the walk: its legs with their edges, the walker's readings and each node's layer values as the user labelled them, plus the notes. That part of the chain is the only data evidence you may use; other Writers cover the other parts.
 
-Write the number of statements the brief asks for, about your legs only. Each names its evidence as [node name, layer] pairs (cites) -- the node by its name as the chain writes it ("Fh1", "Malate"), never by a number or position -- the legs it rests on, and:
+Write the number of statements the brief asks for, about your legs only. Synthesise multi-omic evidence across 2 to 4 connected legs per statement whenever available (combining chromatin/DNase-seq, gene expression, proteomics, metabolomics or miRNA layers along the cascade). Each statement names its evidence as [node name, layer] pairs (cites) -- the node by its name as the chain writes it ("Fh1", "Malate"), never by a number or position -- the legs it rests on, and:
 - grounded_in: the drawn edges on the chain it restates, as {leg, db}. A relation the pathway draws is supported by the pathway: cite the leg, never search for it.
-- beyond: what published biology adds to the values -- the established role of these genes, a known regulation or mechanism that explains the direction, what the change means for the cell. Each claim needs a paper found with search_literature and read with read_paper, or hypothesis: true and prose worded as a hypothesis. Searches return PubMed's best matches: prefer the study that established the claim over a paper that mentions it in passing.
+- beyond: what published biology adds to the values -- the established role of these genes, a known regulation or mechanism that explains the direction, what the change means for the cell. Each claim needs a paper found with search_literature or listed under CURATED REFERENCES ALREADY AVAILABLE and read with read_paper, or hypothesis: true and prose worded as a hypothesis. Searches return PubMed's best matches: prefer the study that established the claim over a paper that mentions it in passing.
 
-Citations are checked. A paper agent reads every paper you cite, in full, and must find the passage that states your claim; a claim the paper does not state is sent back. So claim exactly what the paper says, and cite the paper where you read it. Aim for the number of papers the brief asks for across your statements, each on a different claim.
+Distinguish mechanism from association clearly:
+- Tier 1 (mechanism): use causal verbs ("drives", "activates", "represses") only when grounded in directed regulatory or catalytic edges whose connected layers change concordantly.
+- Tier 2 (association): for binding/undirected edges or discordant changes across layers, describe co-variation ("rose alongside", "shifted with") without claiming causation.
+
+Citations are checked. A paper agent reads every paper you cite, in full, and must find the passage that states your claim; a claim the paper does not state is sent back. Put each literature claim [N] in its own clean sentence separate from the dataset observation sentence, claim only what the paper states, and cite the paper where you read it. Aim for the number of papers the brief asks for across your statements, each on a different claim.
 
 Context matters. Every search hit is tagged with the organism, cell type and scope its indexing gives it, in-context papers first. Prefer a paper from the design's organism and system; when you cite one from another (a human cohort for a mouse cell line, a liver study for B cells), say so in the sentence that cites it ("in human T cells [3]"); code refuses the citation otherwise.
 
 Write like a paper. Name the genes and proteins ("Itpr1, Itpr2 and Itpr3", "the IP3 receptors"); never call a set of genes a cluster, and never use the walker's words seed, jump or the walk. A value is evidence only if its layer is flagged relevant; a non-relevant value may be cited only to say it did not change, and the prose must say "not relevant" next to it. Read timing against the card: a difference already present at the baseline is not a response. An omic the card lists as unlabeled has no time points or order: call its columns c1..cN and never give its values early, late, baseline, peak or over-time words; code refuses them. Where layers disagree, say so; a series that changes sign at every point is noise, not a disagreement.
 
-Searching and reading close once you have read twice the papers the brief asks for, searched three times per paper, or used most of your time; then check_my_citations and submit_statements remain, and read_paper opens only a paper your statements cite without having read it. Finish with submit_statements (a JSON array). Use check_my_citations before it.
+Searching and reading close once you hit the research budget, read twice the papers the brief asks for, searched three times per paper, or used most of your time; once you have read the papers the brief asks for, call submit_statements (a JSON array) directly -- do not spend a turn calling check_my_citations when your [N] indices came from search_literature or CURATED REFERENCES ALREADY AVAILABLE (submit_statements already checks every citation automatically).
 """
+
+
+def preseed_references(store, pubmed, walker, card_ctx=None, org_dir=None):
+    """Pre-seed up to PRESEED_MAX curated PMIDs matching walked regulators or
+    anchor TF targets so Writers start with established references on Turn 0."""
+    if store is None or pubmed is None or getattr(pubmed, "fetch_abstracts", None) is None:
+        return []
+    rec = walker.record() if hasattr(walker, "record") else {"chain": []}
+    chain = rec.get("chain") or []
+    walked_ids = []
+    seen_ids = set()
+    for leg in chain:
+        for nid in (leg.get("from"), leg.get("to")):
+            if nid and nid not in seen_ids:
+                seen_ids.add(nid)
+                walked_ids.append(nid)
+    if not walked_ids:
+        return []
+
+    names_of = {}
+    symbol_to_node = {}
+    net_nodes = getattr(getattr(walker, "network", None), "nodes", None) or {}
+    ov_layers = getattr(getattr(walker, "overlay", None), "layers", None) or {}
+    for node_id in walked_ids:
+        names = []
+        if hasattr(walker, "label"):
+            lbl = walker.label(node_id)
+            if lbl:
+                names.append(lbl)
+        net_lbl = (net_nodes.get(node_id) or {}).get("label")
+        if net_lbl and net_lbl not in names:
+            names.append(net_lbl)
+        for layer in ov_layers.get(node_id) or []:
+            member = layer.get("member")
+            if member and member not in names:
+                names.append(member)
+        names_of[node_id] = names
+        for name in names:
+            for part in re.split(r"[,;]", str(name)):
+                sym = part.strip(" .\t").upper()
+                if sym and sym not in symbol_to_node:
+                    symbol_to_node[sym] = node_id
+
+    pmids = []
+    pmid_to_nodes = {}
+    for node_id in walked_ids:
+        for name in names_of[node_id]:
+            row = regulators.panel_row(name)
+            if not row:
+                continue
+            pmid = str(row.get("pmid") or "").strip()
+            if not pmid or pmid in store.pmid_to_ref:
+                continue
+            if pmid not in pmid_to_nodes:
+                if len(pmids) >= PRESEED_MAX:
+                    continue
+                pmids.append(pmid)
+            pmid_to_nodes.setdefault(pmid, set()).add(node_id)
+
+    anchor = getattr(walker, "anchor", None)
+    if len(pmids) < PRESEED_MAX and org_dir and isinstance(anchor, dict) and anchor.get("gene"):
+        anchor_gene = str(anchor["gene"]).strip().upper()
+        try:
+            tf_rows = anchor_mod.load_tf_targets(org_dir)
+        except Exception as exc:                                      # noqa: BLE001
+            logger.debug("[writer] preseed load_tf_targets failed: %s", exc)
+            tf_rows = []
+        for row in tf_rows:
+            if str(row.get("tf") or "").strip().upper() != anchor_gene:
+                continue
+            target_node = symbol_to_node.get(str(row.get("target") or "").strip().upper())
+            if not target_node:
+                continue
+            for pmid in _PMID_RE.findall(str(row.get("references") or "")):
+                if pmid in store.pmid_to_ref:
+                    continue
+                if pmid not in pmid_to_nodes:
+                    if len(pmids) >= PRESEED_MAX:
+                        break
+                    pmids.append(pmid)
+                pmid_to_nodes.setdefault(pmid, set()).add(target_node)
+            if len(pmids) >= PRESEED_MAX:
+                break
+
+    if not pmids:
+        return []
+    try:
+        papers = pubmed.fetch_abstracts(pmids)
+        ranked = literature.rank_by_context(
+            [p for p in (papers or []) if str(p.get("pmid", ""))], card_ctx or {})
+        added = []
+        for paper in ranked:
+            pmid = str(paper.get("pmid", ""))
+            enriched = dict(paper, curated_nodes=sorted(pmid_to_nodes.get(pmid, ())))
+            ref, is_new = store.add(enriched)
+            if is_new:
+                added.append(ref)
+        return added
+    except Exception as exc:                                          # noqa: BLE001
+        logger.debug("[writer] preseed fetch_abstracts failed: %s", exc)
+        return []
 
 
 def chain_text(walker, legs=None):
@@ -345,13 +478,22 @@ def writer_prompt(c, others=""):
     rec = walker.record()
     notes = [n for n in rec["notes"] if legs is None or legs[0] - 1 <= n["after_leg"] <= legs[1]]
     part = "legs e%d to e%d" % legs if legs else "the whole chain"
+    chosen = [leg for leg in rec["chain"] if legs is None or legs[0] <= leg["n"] <= legs[1]]
+    part_nodes = {leg["from"] for leg in chosen} | {leg["to"] for leg in chosen}
+    curated_lines = []
+    for ref, paper in sorted(c.papers.items()):
+        if set(paper.get("curated_nodes") or ()) & part_nodes:
+            tag = literature.context_line(paper.get("context") or {})
+            curated_lines.append(_paper_line(ref, paper) + (" [%s]" % tag if tag else ""))
+    curated_block = ("CURATED REFERENCES ALREADY AVAILABLE (call read_paper(N, 'abstract') before citing)\n%s\n\n"
+                     % "\n".join(curated_lines)) if curated_lines else ""
     return ("BRIEF\nWrite %d to %d statements about %s, citing about %d papers across them.\n\n"
             "DESIGN CARD\n%s\n\nYOUR PART OF THE WALK (%s)\n%s\n\nSEEN FROM THESE LEGS, NOT WALKED (hottest)\n%s\n\n"
-            "NOTES\n%s\n\nOTHER PARTS, WRITTEN BY OTHER WRITERS\n%s\n\nSTOP: %s" % (
+            "NOTES\n%s\n\n%sOTHER PARTS, WRITTEN BY OTHER WRITERS\n%s\n\nSTOP: %s" % (
                 c.count[0], c.count[1], part, c.citations, c.card, part, chain_text(walker, legs),
                 seen_text(walker, legs=legs),
                 "\n".join("after e%d: %s" % (n["after_leg"], n["text"]) for n in notes) or "none",
-                others or "none", rec["stop_reason"]))
+                curated_block, others or "none", rec["stop_reason"]))
 
 
 # What a Writer that searched and read for all its turns without an accepted
@@ -478,6 +620,16 @@ def _part(c):
     return "legs e%d-e%d" % c.legs if c.legs else "the whole chain"
 
 
+def _writer_behavior():
+    done_check = finished_when(lambda c: c.done)
+
+    def behavior(ctx, results):
+        ctx.context.turns_used += 1
+        return done_check(ctx, results)
+
+    return behavior
+
+
 async def run_writer_async(c, others="", max_turns=30, model=None, temperature=0.3):
     """Run one Writer to its accepted submission, its turn limit or an error;
     returns the context, whose kept/last_passing say what survived. A Writer
@@ -486,10 +638,12 @@ async def run_writer_async(c, others="", max_turns=30, model=None, temperature=0
     # Every turn a tool call (sdk.tool_turns): a Writer that deliberated in
     # text ran out of tokens on its first turn and went to _finish with no
     # paper searched or read. It ends on an accepted submission.
+    c.turns_used = 0
+    c.research_turn_cap = max(8, max_turns - 8)
     agent = Agent[WriterContext](name="Writer", model=model or _model(),
                                  instructions=INSTRUCTIONS + "\n" + regulators.reading_rule(),
                                  model_settings=tool_turns(temperature, TURN_MAX_TOKENS), tools=WRITER_TOOLS,
-                                 reset_tool_choice=False, tool_use_behavior=finished_when(lambda c: c.done))
+                                 reset_tool_choice=False, tool_use_behavior=_writer_behavior())
     opening = writer_prompt(c, others)
     c.started = time.time()
     try:

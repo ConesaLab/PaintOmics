@@ -862,5 +862,196 @@ class HeatIsNotAValueTest(unittest.TestCase):
         self.assertEqual(w.refusals, 3)
 
 
+
+
+class M1AccelerationAndWalkTagsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.data_dir = fx.make_data_dir()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.data_dir, ignore_errors=True)
+
+    def test_csr_cache_lifecycle_deduplicates_mutual_edges_and_handles_empty_graphs(self):
+        # Empty graph and 0-edge graph
+        empty = net_mod.Network("tst")
+        self.assertIsNone(empty._csr_cache)
+        self.assertEqual(heat_mod.compute_heat(empty, set(), {}), {})
+        self.assertIsNotNone(empty._csr_cache)
+
+        empty.add_node("g:1", "A", "gene")
+        self.assertIsNone(empty._csr_cache)
+        h0 = heat_mod.compute_heat(empty, {"g:1"}, {"g:1": True})
+        self.assertEqual(h0["g:1"]["degree"], 0)
+        self.assertEqual(h0["g:1"]["n"], 0)
+
+        # Mutual directed edges (g:1 -> g:2 and g:2 -> g:1) must count once, not twice
+        net = net_mod.Network("tst")
+        for i in range(1, 5):
+            net.add_node("g:%d" % i, "G%d" % i, "gene")
+        net.add_edge("g:1", "g:2", 1, "KEGG:tst", "activation")
+        net.add_edge("g:2", "g:1", 1, "KEGG:tst", "activation")
+        net.add_edge("g:2", "g:3", -1, "KEGG:tst", "inhibition")
+        net.add_edge("g:3", "g:4", 1, "KEGG:tst", "activation")
+        measured = {"g:1", "g:2", "g:3", "g:4"}
+        relevant = {"g:1": True, "g:2": True, "g:3": False, "g:4": True}
+        csr_heat = heat_mod.compute_heat(net, measured, relevant)
+        self.assertEqual(csr_heat["g:1"]["degree"], 1)
+        self.assertEqual(csr_heat["g:2"]["degree"], 2)
+        self.assertEqual(csr_heat["g:2"]["n"], 2)
+        self.assertEqual(csr_heat["g:2"]["x"], 1)
+
+        # Compare bit-for-bit against non-CSR fallback and verify from_dict/add_edge reset
+        class _FallbackNet(object):
+            def __init__(self, inner):
+                self.nodes = inner.nodes
+
+            def neighbours(self, v):
+                return inner_net.neighbours(v)
+
+        inner_net = net
+        fallback_heat = heat_mod.compute_heat(_FallbackNet(net), measured, relevant)
+        self.assertEqual(csr_heat, fallback_heat)
+
+        reloaded = net_mod.Network.from_dict(net.to_dict())
+        self.assertIsNone(reloaded._csr_cache)
+        self.assertEqual(heat_mod.compute_heat(reloaded, measured, relevant), csr_heat)
+        reloaded.add_edge("g:1", "g:4", 1, "KEGG:tst", "activation")
+        self.assertIsNone(reloaded._csr_cache)
+
+    def test_show_node_tags_tier_concordance_omics_radius_and_caps_detail_at_12(self):
+        from src.classes.AIInterpret.walker import anchor as anchor_mod
+        net = net_mod.Network("tst")
+        net.add_node("g:0", "Anchor", "gene")
+        net.add_node("g:1", "Seed", "gene")
+        net.add_edge("g:0", "g:1", 1, "KEGG:tst1", "activation")
+        # Add 15 relevant open neighbours on g:1, plus discordant/assoc/out-of-radius cases
+        ov = ov_mod.Overlay()
+        ov.measured.update({"g:0", "g:1"})
+        ov.r["g:0"] = True
+        ov.r["g:1"] = True
+        ov.layers["g:0"] = [{"omic": "Gene expression", "member": "Anchor", "relevant": True,
+                             "values": [2.0], "text": "0h +2.00"}]
+        ov.layers["g:1"] = [{"omic": "Gene expression", "member": "Seed", "relevant": True,
+                             "values": [2.0], "text": "0h +2.00"}]
+        for i in range(2, 17):
+            nid = "g:%d" % i
+            net.add_node(nid, "N%02d" % i, "gene")
+            if i == 2:
+                # 2 relevant omics, concordant mech (+1, both up)
+                net.add_edge("g:1", nid, 1, "KEGG:tst1", "activation")
+                ov.layers[nid] = [
+                    {"omic": "Gene expression", "member": "N02", "relevant": True,
+                     "values": [1.8], "text": "0h +1.80"},
+                    {"omic": "Proteomics", "member": "N02", "relevant": True,
+                     "values": [1.5], "text": "0h +1.50"},
+                ]
+            elif i == 3:
+                # assoc discordant (+1 edge, Seed up, N03 down)
+                net.add_edge("g:1", nid, 1, "KEGG:tst1", "binding/association")
+                ov.layers[nid] = [{"omic": "Gene expression", "member": "N03", "relevant": True,
+                                   "values": [-1.9], "text": "0h −1.90"}]
+            else:
+                net.add_edge("g:1", nid, 1, "KEGG:tst1", "activation")
+                ov.layers[nid] = [{"omic": "Gene expression", "member": "N%02d" % i, "relevant": True,
+                                   "values": [1.2], "text": "0h +1.20"}]
+            ov.measured.add(nid)
+            ov.r[nid] = True
+        # Out-of-radius neighbour of g:2 (dist=3 from anchor g:0)
+        net.add_node("g:99", "FarNode", "gene")
+        net.add_edge("g:2", "g:99", 1, "KEGG:tst1", "activation")
+        ov.measured.add("g:99")
+        ov.r["g:99"] = True
+        ov.layers["g:99"] = [{"omic": "Gene expression", "member": "FarNode", "relevant": True,
+                              "values": [1.1], "text": "0h +1.10"}]
+        ov.heat = heat_mod.compute_heat(net, ov.measured, ov.r)
+        w = Walker(net, ov, "network", params_for("network"))
+        w.dist = anchor_mod.distances(net, "g:0")
+        w.anchor = {"gene": "Anchor", "node": "g:0", "direction": "up", "in_graph": True}
+        opening = w.start_at("g:1", 6, "test")
+        self.assertIn("N02 r=1 heat", opening)
+        self.assertIn("[+ mech, concordant, 2 omics", opening)
+        self.assertIn("[+ assoc, discordant, 1 omic", opening)
+        # Anchor g:0 is at dist 0, N02..N16 are at dist 2 (within ANCHOR_RADIUS=2)
+        self.assertNotIn("out of anchor radius", opening)
+        # Detailed blocks capped at min(12, candidates=40) == 12
+        detail_part = opening.split("relevant neighbours' layers:")[1]
+        self.assertEqual(detail_part.count("(r=1, heat "), 12)
+        # Stepping onto g:2 (which has a dist=1/2 unread neighbour g:1? g:1 is visited,
+        # so attach an unread near neighbour to g:2 to verify out of anchor radius tag)
+        net.add_node("g:98", "NearUnread", "gene")
+        net.add_edge("g:0", "g:98", 1, "KEGG:tst1", "activation")
+        net.add_edge("g:2", "g:98", 1, "KEGG:tst1", "activation")
+        ov.measured.add("g:98")
+        ov.r["g:98"] = True
+        ov.layers["g:98"] = [{"omic": "Gene expression", "member": "NearUnread", "relevant": True,
+                              "values": [1.3], "text": "0h +1.30"}]
+        ov.heat = heat_mod.compute_heat(net, ov.measured, ov.r)
+        w.dist = anchor_mod.distances(net, "g:0")
+        step_out = w.step("N02", "N02 Gene expression +1.80", "follow concordant mech")
+        self.assertIn("FarNode", step_out)
+        self.assertIn("out of anchor radius", step_out)
+        # No bare decimals in bracket tags -> verify.data_values finds only real values
+        self.assertEqual(verify.data_values("[+ mech, concordant, 2 omics, out of anchor radius]"), [])
+
+    def test_step_with_inline_note_validates_before_mutating_and_respects_budget(self):
+        graph = net_mod.build_network("tst", self.data_dir).filter_pathway("KEGG:tst00001")
+        ov = ov_mod.overlay_job(graph, fx.make_job())
+        ov.heat["g:3"] = dict(ov.heat["g:3"], heat=2.43)
+        w = Walker(graph, ov, "KEGG:tst00001", params_for("pathway"))
+        w.start_at("g:2", 4, "test")
+
+        # Note over char limit refuses BEFORE mutating steps/closed/chain
+        bad_len = w.step("Ccc", "Ccc Gene expression 6h −0.10", "read", note="x" * 401)
+        self.assertTrue(bad_len.startswith("REFUSED"), bad_len)
+        self.assertEqual((len(w.chain), w.budget["steps"], len(w.closed), w.notes), (0, 4, 0, []))
+
+        # Note quoting an invented value refuses BEFORE mutating steps/closed/chain
+        bad_val = w.step("Ccc", "Ccc Gene expression 6h −0.10", "read", note="Ccc is +9.99 here")
+        self.assertTrue(bad_val.startswith("REFUSED"), bad_val)
+        self.assertEqual((len(w.chain), w.budget["steps"], len(w.closed), w.notes), (0, 4, 0, []))
+
+        # Valid inline note records note and decrements note budget
+        ok = w.step("Ccc", "Ccc Gene expression 6h −0.10", "read", note="Bbb −1.20 connects to Ccc −0.10")
+        self.assertTrue(ok.startswith("e1"), ok)
+        self.assertEqual(len(w.notes), 1)
+        self.assertEqual(w.notes[0]["after_leg"], 1)
+        self.assertEqual(w.notes[0]["node"], "g:3")
+        self.assertEqual(w.budget, {"steps": 3, "jumps": 1, "notes": 1})
+
+        # Exhaust notes budget, then step(..., note=...) must NOT refuse the step
+        w.budget["notes"] = 0
+        ok2 = w.step("Eee", "Eee Proteomics 2h +2.10", "next", note="Eee rises +2.10")
+        self.assertTrue(ok2.startswith("e2"), ok2)
+        self.assertEqual(len(w.notes), 1)
+        self.assertEqual(w.budget["steps"], 2)
+
+    def test_sdk_run_plan_async_prescans_graph_before_runner(self):
+        import asyncio
+        import types
+        from src.classes.AIInterpret.walker import sdk
+
+        graph = net_mod.build_network("tst", self.data_dir).filter_pathway("KEGG:tst00001")
+        ov = ov_mod.overlay_job(graph, fx.make_job())
+        planner = Walker(graph, ov, "KEGG:tst00001", params_for("pathway"))
+        prompts = []
+
+        async def _fake_run(agent, prompt, context=None, max_turns=None, run_config=None):
+            prompts.append(prompt)
+            return types.SimpleNamespace(final_output="", to_input_list=lambda: [])
+
+        saved = sdk.Runner.run
+        sdk.Runner.run = staticmethod(_fake_run)
+        try:
+            asyncio.run(sdk.run_plan_async(planner, "CARD", model="stub"))
+        finally:
+            sdk.Runner.run = saved
+        self.assertIsNotNone(planner.ranked)
+        self.assertEqual(planner.scans, 1)
+        self.assertIn("GRAPH SCAN", prompts[0])
+        self.assertIn("candidate 1", prompts[0])
+
+
 if __name__ == "__main__":
     unittest.main()

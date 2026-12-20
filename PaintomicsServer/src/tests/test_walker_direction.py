@@ -520,5 +520,53 @@ class DirectionTest(unittest.TestCase):
         self.assertEqual((gate["checked"], gate["unchecked"]), (1, 0))
 
 
+    def test_multiple_hits_fan_out_concurrently_and_aggregate_in_deterministic_order(self):
+        import threading
+        graph = net_mod.build_network("tst", self.data_dir).filter_pathway("KEGG:tst00001")
+        ov = ov_mod.overlay_job(graph, fx.make_job())
+        walker = policies.greedy(Walker(graph, ov, "KEGG:tst00001", params_for("pathway")))
+        # Rename two distinct chain nodes to panel regulators with opposing classes
+        nodes = sorted({n for leg in walker.chain for n in (leg.src, leg.dst)})
+        self.assertGreaterEqual(len(nodes), 2)
+        fb, inh = self.feedback["symbol"], self.inhibitor["symbol"]
+        for node_id, symbol in ((nodes[0], fb), (nodes[1], inh)):
+            graph.nodes[node_id]["label"] = symbol
+            layer = ov.layers[node_id][0]
+            layer["member"], layer["values"], layer["relevant"] = symbol, [-0.2, -2.0, -1.5], True
+            layer["text"] = ov_mod.values_text(layer["values"], ["0h", "2h", "6h"])
+
+        seen_threads = set()
+        barrier = threading.Barrier(3, timeout=2.0)
+
+        class ConcurrentStub(object):
+            def complete_json(self, messages, name, *args, **kwargs):
+                seen_threads.add(threading.current_thread().ident)
+                user = messages[1]["content"]
+                if name == "direction_claim":
+                    # Wait for all 3 hits to enter concurrently, then force fb to finish last
+                    barrier.wait()
+                    if fb in user:
+                        time.sleep(0.05)
+                    return {"claimed": "up", "quote": "derepressing"}
+                if name == "direction_fit":
+                    values = user.split("VALUES OF")[1].split("\n", 1)[1].split("\n\nSTATEMENT")[0]
+                    return {"consistent": ("−2" in values or "-2" in values), "note": "checked"}
+                raise AssertionError(name)
+
+        stmt_a = {"n": 2, "claim": "%s fell" % inh, "prose": "%s fell" % inh,
+                  "cites": [[inh, "Gene expression"]], "legs": [1]}
+        stmt_b = {"n": 1, "claim": "%s fell, derepressing" % fb, "prose": "%s fell, derepressing" % fb,
+                  "cites": [[fb, "Gene expression"], [inh, "Gene expression"]], "legs": [1]}
+        # Passed out of n-order: n=2 before n=1, and n=1 has two hits (fb then inh)
+        verdicts, objections = direction.direction_check(ConcurrentStub(), [stmt_a, stmt_b], walker)
+        self.assertGreaterEqual(len(seen_threads), 2, "multi-hit direction_check did not use worker threads")
+        self.assertEqual(list(verdicts.keys()), [1, 2])
+        self.assertEqual([v["gene"] for v in verdicts[1]], [fb, inh])
+        self.assertEqual([v["gene"] for v in verdicts[2]], [inh])
+        self.assertEqual(list(objections.keys()), [1])
+        self.assertIn(fb, objections[1][0])
+        self.assertIn("reports the pathway down, not up", objections[1][0])
+
+
 if __name__ == "__main__":
     unittest.main()

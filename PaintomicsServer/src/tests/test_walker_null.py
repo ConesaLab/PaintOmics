@@ -217,5 +217,65 @@ class UntestableTest(unittest.TestCase):
         self.assertIn("4 relevant features", gate["why"])
 
 
+
+    def test_structure_null_uses_cached_csr_with_exact_parity_on_mutual_edges(self):
+        graph = _path_graph(6)
+        graph.add_edge("g:2", "g:1", -1, "KEGG:tst00009", "inhibition")
+        graph.add_edge("g:4", "g:3", 1, "KEGG:tst00009", "activation")
+        ov = _overlay(graph, {"g:1", "g:2", "g:3", "g:4"})
+        self.assertIsNotNone(graph._csr_cache)
+        gate_csr = _gate(graph, ov, k=8)
+        # Re-run without csr_adjacency to confirm identical result
+        orig_csr = graph.csr_adjacency
+        graph.csr_adjacency = None
+        try:
+            ov_fallback = _overlay(graph, {"g:1", "g:2", "g:3", "g:4"})
+            gate_fallback = _gate(graph, ov_fallback, k=8)
+        finally:
+            graph.csr_adjacency = orig_csr
+        self.assertEqual(gate_csr, gate_fallback)
+
+
+
+    def test_deduplicated_hypergeom_matches_full_sf_bit_for_bit(self):
+        from scipy.stats import hypergeom
+        import numpy as np
+
+        graph = net_mod.Network("tst")
+        for i in range(1, 13):
+            graph.add_node("g:%d" % i, "G%d" % i, "gene")
+        # Create hubs/leaves with x=0, x=n, partial x, and unmeasured nodes
+        for dst in ("g:2", "g:3", "g:4", "g:5"):
+            graph.add_edge("g:1", dst, 1, "KEGG:tst", "activation")
+        for dst in ("g:6", "g:7"):
+            graph.add_edge("g:2", dst, 1, "KEGG:tst", "activation")
+        graph.add_edge("g:8", "g:9", 1, "KEGG:tst", "activation")
+        graph.add_edge("g:10", "g:11", 1, "KEGG:tst", "activation")
+        # g:12 is isolated (degree 0), g:11 is unmeasured
+        measured = {"g:%d" % i for i in range(1, 11)} | {"g:12"}
+        relevant = {"g:2": True, "g:3": True, "g:4": True, "g:5": True,
+                    "g:6": False, "g:7": False, "g:9": True}
+        out = heat_mod.compute_heat(graph, measured, relevant)
+        N = len(measured)
+        K = sum(1 for v in measured if relevant.get(v))
+        for v in graph.nodes:
+            nb = [w for w in graph.neighbours(v) if w in measured]
+            n = len(nb)
+            x = sum(1 for w in nb if relevant.get(w))
+            nt = N - (1 if v in measured else 0)
+            kt = K - (1 if (v in measured and relevant.get(v)) else 0)
+            expected_p = float(hypergeom.sf(x - 1, nt, kt, n)) if (n > 0 and nt > 0) else 1.0
+            expected_h = float(max(0.0, -np.log10(max(expected_p, 1e-300)))) if n > 0 else 0.0
+            self.assertEqual(out[v]["n"], n, v)
+            self.assertEqual(out[v]["x"], x, v)
+            self.assertEqual(out[v]["p"], expected_p, v)
+            self.assertEqual(out[v]["heat"], expected_h, v)
+        # Verify x == 0 (g:2 has only non-relevant neighbours g:6, g:7 and relevant g:1? g:1 is not relevant -> x=0)
+        self.assertEqual(out["g:2"]["x"], 0)
+        self.assertEqual(out["g:2"]["p"], 1.0)
+        # Verify x == n (g:1 has 4 measured neighbours, all 4 relevant)
+        self.assertEqual(out["g:1"]["x"], out["g:1"]["n"])
+
+
 if __name__ == "__main__":
     unittest.main()

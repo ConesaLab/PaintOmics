@@ -19,42 +19,69 @@ from src.classes.AIInterpret.walker.tiers import is_currency
 def compute_heat(network, measured, relevant):
     """{node: {n, x, p, heat, degree}} for every node of the network.
 
-    Neighbour counts are gathered in one pass over the adjacency; the
-    hypergeometric tail is one vectorised SciPy call over every node, not one
-    call per node (the planted-module grid recomputes heat hundreds of times).
+    Neighbour counts are gathered via the network's cached CSR adjacency when
+    available (falling back to network.neighbours(v) for minimal graph mocks);
+    the hypergeometric tail is one vectorised SciPy call over every node, not
+    one call per node (the planted-module grid and structure null recompute
+    heat dozens to hundreds of times).
     """
-    ids = list(network.nodes)
-    index = {v: i for i, v in enumerate(ids)}
-    meas = np.zeros(len(ids), dtype=bool)
-    rel = np.zeros(len(ids), dtype=bool)
-    for v in measured:
-        i = index.get(v)
-        if i is not None:
-            meas[i] = True
-            rel[i] = bool(relevant.get(v))
-    n = np.zeros(len(ids), dtype=np.int64)
-    x = np.zeros(len(ids), dtype=np.int64)
-    degree = np.zeros(len(ids), dtype=np.int64)
-    for i, v in enumerate(ids):
-        nb = [index[w] for w in network.neighbours(v) if w in index]
-        degree[i] = len(nb)
-        if nb:
-            m = meas[nb]
-            n[i] = int(m.sum())
-            x[i] = int((m & rel[nb]).sum())
+    csr_fn = getattr(network, "csr_adjacency", None)
+    if callable(csr_fn):
+        ids, index, adj_csr, degree = csr_fn()
+        meas = np.zeros(len(ids), dtype=bool)
+        rel = np.zeros(len(ids), dtype=bool)
+        for v in measured:
+            i = index.get(v)
+            if i is not None:
+                meas[i] = True
+                rel[i] = bool(relevant.get(v))
+        meas_vec = meas.astype(np.int64)
+        rel_vec = (meas & rel).astype(np.int64)
+        n = np.asarray(adj_csr @ meas_vec, dtype=np.int64)
+        x = np.asarray(adj_csr @ rel_vec, dtype=np.int64)
+    else:
+        ids = list(network.nodes)
+        index = {v: i for i, v in enumerate(ids)}
+        meas = np.zeros(len(ids), dtype=bool)
+        rel = np.zeros(len(ids), dtype=bool)
+        for v in measured:
+            i = index.get(v)
+            if i is not None:
+                meas[i] = True
+                rel[i] = bool(relevant.get(v))
+        n = np.zeros(len(ids), dtype=np.int64)
+        x = np.zeros(len(ids), dtype=np.int64)
+        degree = np.zeros(len(ids), dtype=np.int64)
+        for i, v in enumerate(ids):
+            nb = [index[w] for w in network.neighbours(v) if w in index]
+            degree[i] = len(nb)
+            if nb:
+                m = meas[nb]
+                n[i] = int(m.sum())
+                x[i] = int((m & rel[nb]).sum())
     N = int(meas.sum())
     K = int(rel.sum())
     n_total = N - meas.astype(np.int64)
     k_total = K - (meas & rel).astype(np.int64)
     p = np.ones(len(ids))
     live = (n > 0) & (n_total > 0)
-    if live.any():
-        p[live] = hypergeom.sf(x[live] - 1, n_total[live], k_total[live], n[live])
+    pos = live & (x > 0)
+    if pos.any():
+        params = np.column_stack((x[pos] - 1, n_total[pos], k_total[pos], n[pos]))
+        view = np.ascontiguousarray(params).view(np.dtype((np.void, params.dtype.itemsize * 4))).ravel()
+        _, idx, inv = np.unique(view, return_index=True, return_inverse=True)
+        uniq = params[idx]
+        p_uniq = hypergeom.sf(uniq[:, 0], uniq[:, 1], uniq[:, 2], uniq[:, 3])
+        p[pos] = p_uniq[inv]
     # A heat is unsigned: -log10(1) is -0.0, which printed "heat -0.00" (4,751
     # times in rounds heat6 and heat7) and was copied as a signed value.
     heat = np.maximum(np.where(n > 0, -np.log10(np.maximum(p, 1e-300)), 0.0), 0.0) + 0.0
-    return {v: {"n": int(n[i]), "x": int(x[i]), "p": float(p[i]), "heat": float(heat[i]),
-                "degree": int(degree[i])} for i, v in enumerate(ids)}
+    return {
+        v: {"n": ni, "x": xi, "p": pi, "heat": hi, "degree": di}
+        for v, ni, xi, pi, hi, di in zip(
+            ids, n.tolist(), x.tolist(), p.tolist(), heat.tolist(), degree.tolist()
+        )
+    }
 
 
 def degree_cap(heat, percentile=99):

@@ -65,11 +65,15 @@ PAPER_AGENT_BRIEF = (
     "or states something weaker or different, is not support; say what the paper does say in the note.\n"
     "- section is the label the passage sits under, in lower case (abstract, introduction, results, "
     "discussion or other).\n"
-    "- note: one line on why the passage supports the claim, or why nothing does.\n"
-    "- beyond_passage: when a SENTENCE is given, true if the sentence attributes to the paper anything the passage "
-    "does not state -- a stronger mechanism, another cell type or organism, a direction, a generalisation. The "
-    "sentence may also report the user's own measurements (numbers with signs, time points); those are not the "
-    "paper's and do not count. False when no sentence is given."
+    "- note: one line on why the passage supports the claim, or why nothing does. Whenever "
+    "beyond_passage is true, note MUST start with \"Overclaim: <exact phrase in SENTENCE>\" naming the "
+    "exact phrase attributed to the paper that the passage does not state.\n"
+    "- beyond_passage: when a SENTENCE is given, true ONLY when the clause citing this paper makes an "
+    "unstated claim attributed to the paper (a stronger mechanism, a different species or cell type "
+    "presented as the paper's finding, or the opposite direction). Do NOT set beyond_passage to true on: "
+    "(1) qualitative or numeric observations of the user's dataset (e.g. \"locus stays accessible\", "
+    "\"in this time course\", fold changes, time points), (2) gene or protein aliases (e.g. "
+    "Bcl2l1/Bcl-xL), or (3) separate clauses not attributed to this paper. False when no sentence is given."
 )
 
 # NFKC already turns no-break and thin spaces into spaces; quotes and dashes
@@ -212,7 +216,8 @@ class LiteratureStore:
         return out
 
 
-async def check_citation(store, client, pubmed, ref, claim, slots, deadline=None, sentence=None):
+async def check_citation(store, client, pubmed, ref, claim, slots, deadline=None, sentence=None,
+                         stop_event=None):
     """Confirm that paper ``ref`` states ``claim``, and that ``sentence`` (the
     prose the reader sees citing it, when given) attributes nothing to the
     paper beyond that passage. Returns the verdict: {supported, quote,
@@ -249,11 +254,13 @@ async def check_citation(store, client, pubmed, ref, claim, slots, deadline=None
             # than when it was queued, and none is not a call worth sending.
             # A wait in the gateway's pacer ends with the stage (store.stopped):
             # cancelling the coroutine leaves the thread asleep toward its slot.
+            ev = store.stopped if stop_event is None else stop_event
+
             def ask():
                 budget = None if deadline is None else deadline - time.time()
-                if store.stopped.is_set() or (budget is not None and budget < llm_client.MIN_CALL_SECONDS):
+                if ev.is_set() or (budget is not None and budget < llm_client.MIN_CALL_SECONDS):
                     return _NO_TIME
-                with pacing.stopped_by(store.stopped):
+                with pacing.stopped_by(ev):
                     return client.complete_json(
                         [{"role": "system", "content": PAPER_AGENT_BRIEF}, {"role": "user", "content": prompt}],
                         "citation_check", QUOTE_SCHEMA, llm_client.embedded_json, 900, 0.0, budget_seconds=budget)
@@ -270,7 +277,8 @@ async def check_citation(store, client, pubmed, ref, claim, slots, deadline=None
     found = find_passage(quote, sections, str(out.get("section") or "").lower().strip("[] ")) \
         if out.get("supported") and QUOTE_MIN_CHARS <= len(quote) <= QUOTE_MAX_CHARS else None
     if found and sentence and out.get("beyond_passage") is True:
-        verdict = {"supported": False, "why": "the sentence says more than the passage: %s"
+        verdict = {"supported": False, "quote": found[1], "section": found[0],
+                   "why": "the sentence says more than the passage: %s"
                    % str(out.get("note") or "it attributes to the paper what the paper does not state")[:200],
                    "beyond_passage": True}
     elif found:

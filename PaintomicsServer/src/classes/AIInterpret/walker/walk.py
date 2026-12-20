@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from src.classes.AIInterpret.walker import heat as heat_mod
 from src.classes.AIInterpret.walker import verify
 from src.classes.AIInterpret.walker.heat import ANCHOR_RADIUS
+from src.classes.AIInterpret.walker.overlay import layer_sign
 from src.classes.AIInterpret.walker.tiers import edge_tier, is_currency
 
 logger = logging.getLogger(__name__)
@@ -186,20 +187,45 @@ class Walker:
         shown = rows[:self.params["names_shown"]]
         self.layers_shown.add(node_id)
         self.heats_shown.update([node_id] + [row["id"] for row in shown])
+        cur_dir = layer_sign(*[l for l in self.overlay.layers.get(node_id, []) if l.get("relevant")])
+        has_near_unread = bool(self.dist and any(
+            r["r"] == 1 and r["open"] and not r["visited"]
+            and r.get("dist") is not None and r["dist"] <= ANCHOR_RADIUS
+            for r in rows))
+
+        def _row_tags(row):
+            tier = "mech" if self._edge_record(node_id, row["id"])["tier"] == 1 else "assoc"
+            tags = ["%s %s" % (sign_glyph(row["sign"]), tier)]
+            nb_layers = self.overlay.layers.get(row["id"], [])
+            if cur_dir and row["sign"] in (1, -1):
+                nb_dir = layer_sign(*[l for l in nb_layers if l.get("relevant")])
+                if nb_dir:
+                    tags.append("concordant" if row["sign"] == cur_dir * nb_dir else "discordant")
+            rel_omics = len({l["omic"] for l in nb_layers if l.get("relevant")})
+            if rel_omics:
+                tags.append("%d omic%s" % (rel_omics, "" if rel_omics == 1 else "s"))
+            if has_near_unread and (row.get("dist") is None or row["dist"] > ANCHOR_RADIUS):
+                tags.append("out of anchor radius")
+            if not row["open"]:
+                tags.append("closed")
+            if row["visited"]:
+                tags.append("walked")
+            return ", ".join(tags)
+
         # "heat 2.43", never a bare number beside the name: an r=0 neighbour
         # shows no layers, and a reading stepping onto one quoted the number
         # it had as the node's value (invented_values).
-        names = " · ".join("%s r=%s heat %.2f%s [%s%s%s]" % (
+        names = " · ".join("%s r=%s heat %.2f%s [%s]" % (
             row["label"], "—" if row["r"] is None else row["r"], row["heat"],
             "" if row.get("dist") is None else " d=%d" % row["dist"],
-            sign_glyph(row["sign"]), "" if row["open"] else ", closed",
-            ", walked" if row["visited"] else "") for row in shown)
+            _row_tags(row)) for row in shown)
         more = "" if len(rows) <= len(shown) else " · %d more" % (len(rows) - len(shown))
         # The layers of the relevant open neighbours, so a reading can quote a
         # node's values BEFORE stepping onto it (the protocol's "candidates with
         # full layer text"); the rest are known by name, r and heat only.
         detail = []
-        for row in [r for r in rows if r["r"] == 1 and r["open"]][:self.params["candidates"]]:
+        detail_limit = min(12, self.params["candidates"])
+        for row in [r for r in rows if r["r"] == 1 and r["open"]][:detail_limit]:
             self.layers_shown.add(row["id"])
             self.heats_shown.add(row["id"])
             detail.append("  %s (r=1, heat %.2f):\n%s" % (
@@ -443,10 +469,14 @@ class Walker:
         why.append("Quote those values, or describe the node without numbers.")
         return self._refuse(tool, args, "\n".join(why))
 
-    def step(self, to, reading, reason=""):
+    def step(self, to, reading, reason="", note=""):
         """Move one edge to a neighbour, with or against the arrow; close that
-        edge in that direction; append a leg with the reading and the reason."""
+        edge in that direction; append a leg with the reading and the reason,
+        and optionally pin a note to the new leg."""
         args = {"to": to, "reading": reading, "reason": reason}
+        note_text = str(note or "").strip()
+        if note_text:
+            args["note"] = note_text
         guard = self._move_guard("step", args)
         if guard:
             return guard
@@ -474,7 +504,12 @@ class Walker:
             return self._refuse("step", args, "The reading must name a layer or member of %s: %s"
                                 % (self.label(target), ", ".join(sorted({
                                     l["omic"] for l in self.overlay.layers.get(target, [])})) or "unmeasured"))
-        refused = self._invented("step", args, {"reading": reading, "reason": reason}, target)
+        if note_text and len(note_text) > NOTE_MAX_CHARS:
+            return self._refuse("step", args, "Notes are at most %d characters." % NOTE_MAX_CHARS)
+        texts = {"reading": reading, "reason": reason}
+        if note_text:
+            texts["note"] = note_text
+        refused = self._invented("step", args, texts, target)
         if refused:
             return refused
         self.closed.add((self.current, target))
@@ -485,9 +520,17 @@ class Walker:
         self.chain.append(leg)
         self.current = target
         self.visited.add(target)
-        head = "e%d · %s → %s · %s · %s · %s %s · %s the arrow" % (
+        note_suffix = ""
+        if note_text:
+            if self.budget["notes"] > 0:
+                self.budget["notes"] -= 1
+                self.notes.append({"after_leg": len(self.chain), "node": self.current, "text": note_text})
+                note_suffix = " · noted"
+            else:
+                note_suffix = " · note skipped (notes budget spent)"
+        head = "e%d · %s → %s · %s · %s · %s %s · %s the arrow%s" % (
             leg.n, self.label(leg.src), self.label(leg.dst), edge["db"], edge["name"],
-            edge["subtype"] or "edge", sign_glyph(edge["sign"]), edge["dir"])
+            edge["subtype"] or "edge", sign_glyph(edge["sign"]), edge["dir"], note_suffix)
         return self._log("step", args, head + "\n" + self._show_node())
 
     def jump(self, to, reading, reason=""):

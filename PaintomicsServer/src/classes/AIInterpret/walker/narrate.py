@@ -75,7 +75,9 @@ RESULTS_SCHEMA = {
 BRIEF = (
     "You write the Results section of a paper from a graph walk over a pathway or a whole interaction "
     "network. Facts come only from "
-    "the kept statements; the prose is yours. Write it as a paper reports results, not as a tour of the "
+    "the kept statements; compose fresh, original prose strictly from KEPT STATEMENTS and PAPERS without "
+    "repeating unkept phrasing or raw wording from outside KEPT STATEMENTS. Write it as a paper reports "
+    "results, not as a tour of the "
     "walk: name the genes and proteins (\"Itpr1, Itpr2 and Itpr3\", \"the IP3 receptors\"), never call a "
     "set of genes a cluster, and never use the walker's words seed, jump or the walk; code removes a "
     "sentence that does. Rules:\n"
@@ -88,7 +90,13 @@ BRIEF = (
     "[eN], layers as [node · layer], papers as [N] only where the statement did. Every paper a statement "
     "cites appears as [N] in its paragraph, next to the claim it supports; PAPERS lists what a reader of "
     "each paper confirmed it states, so give the literature its full weight there.\n"
-    "- Never mention a dropped statement. Past tense, no hedging words the statements do not use.\n"
+    "- In the title and summary, match verb strength to STATEMENT TIER GUIDANCE: only genes backed by a "
+    "tier \"mechanism\" statement (and the perturbation itself only when anchor mechanism backing is "
+    "confirmed) may take mechanistic verbs (drives, activates, represses, induces, inhibits, regulates); "
+    "claims and genes backed only by \"association\" statements must use associational/change wording "
+    "(rose, fell, accompanied, shifted, was higher/lower).\n"
+    "- Write fresh prose solely for what KEPT STATEMENTS record; never mention unkept claims. Past tense, "
+    "no hedging words the statements do not use.\n"
     "- An omic the design card lists as unlabeled has no time points: describe its values by column (c1..cN) "
     "and give them no early, late, baseline, peak or over-time word, even in a sentence about another gene.\n"
     "- Length %d to %d words."
@@ -183,8 +191,48 @@ class Unanswered(Exception):
         self.rate_limited = rate_limited
 
 
+def _stmt_genes(stmt):
+    if stmt.get("_genes"):
+        return [str(g) for g in stmt["_genes"] if g]
+    genes = []
+    for cite in stmt.get("cites") or []:
+        if isinstance(cite, (list, tuple)) and cite and cite[0]:
+            genes.append(str(cite[0]))
+    return genes
+
+
+def _tier_guidance(kept, anchor):
+    mech = [s for s in kept if (s.get("tier") or "association") == "mechanism"]
+    if not mech:
+        return ("No kept statement has mechanism backing. In the title and summary, use strictly "
+                "associational or change wording (rose, fell, accompanied, shifted, was higher/lower); "
+                "do not use mechanistic verbs (drives, activates, represses, induces, inhibits, regulates).")
+    mech_genes = sorted({g for s in mech for g in _stmt_genes(s)})
+    assoc_only_genes = sorted({g for s in kept if (s.get("tier") or "association") != "mechanism"
+                               for g in _stmt_genes(s)} - set(mech_genes))
+    has_anchor_mech = bool(anchor and anchor.get("in_graph") and any(s.get("near_anchor") for s in mech))
+    lines = []
+    anchor_gene = (anchor or {}).get("gene")
+    if has_anchor_mech and anchor_gene:
+        lines.append("Perturbation (%s): mechanism backing near the anchor is present — mechanistic verbs "
+                     "describing what %s perturbation did are permitted." % (anchor_gene, anchor_gene))
+    else:
+        target = anchor_gene or "the perturbation"
+        lines.append("Perturbation (%s): NO mechanism backing touches the anchor — in the title and summary, "
+                     "describe what changed after %s (rose, fell, shifted, accompanied) rather than saying "
+                     "the perturbation drove, activated, repressed, induced, or caused anything."
+                     % (target, target))
+    if mech_genes:
+        lines.append("Genes with mechanism backing (mechanistic verbs like drives/activates/represses allowed): %s."
+                     % ", ".join(mech_genes))
+    if assoc_only_genes:
+        lines.append("Genes with association-only backing (use rose, fell, accompanied, shifted — NOT "
+                     "mechanistic verbs — in title and summary): %s." % ", ".join(assoc_only_genes))
+    return "\n".join(lines)
+
+
 def narrate(client, card_text, kept, chain_text, papers_text, words=(150, 450),
-            objections=None, temperature=0.3, deadline=None):
+            objections=None, temperature=0.3, deadline=None, anchor=None):
     """The Results dict, or None when the call fails. Raises OutOfTime when
     `deadline` passed, or the call gave up on it, before a readable answer,
     and Unanswered when the last attempt's call failed with time left, or
@@ -199,16 +247,26 @@ def narrate(client, card_text, kept, chain_text, papers_text, words=(150, 450),
     (placeholder_answer); a placeholder summary comes back empty; keys the
     schema does not name (a "plan") are dropped; a summary or paragraph cut
     at its cap is cut back to its last complete sentence (trim_capped_fields)."""
-    prompt = "DESIGN CARD\n%s\n\nCHAIN\n%s\n\nKEPT STATEMENTS\n%s\n\nPAPERS\n%s" % (
-        card_text, chain_text,
-        json.dumps([{"n": s["n"], "claim": s.get("claim"), "prose": s.get("prose"),
-                     "legs": s.get("legs"), "cites": s.get("cites"), "papers": s.get("papers")}
-                    for s in kept], ensure_ascii=False, indent=1),
-        papers_text or "none")
+    prompt = ("DESIGN CARD\n%s\n\nCHAIN\n%s\n\nKEPT STATEMENTS\n%s\n\n"
+              "STATEMENT TIER GUIDANCE\n%s\n\nPAPERS\n%s" % (
+                  card_text, chain_text,
+                  json.dumps([{"n": s["n"], "tier": s.get("tier") or "association",
+                               "near_anchor": bool(s.get("near_anchor")),
+                               "claim": s.get("claim"), "prose": s.get("prose"),
+                               "legs": s.get("legs"), "cites": s.get("cites"), "papers": s.get("papers")}
+                              for s in kept], ensure_ascii=False, indent=1),
+                  _tier_guidance(kept, anchor),
+                  papers_text or "none"))
     if objections:
         prompt += "\n\nYOUR PREVIOUS DRAFT FAILED THESE CHECKS; fix every one:\n- " + "\n- ".join(objections)
     max_tokens = max(2500, int(words[1] * 5))
-    brief = BRIEF % (len(kept), max(0, len(kept) - 1), words[0], words[1])
+    max_connectives = min(5, max(0, len(kept) - 1))
+    per_para = max(55, min(115, int(words[1] * 0.80 / max(1, len(kept)))))
+    brief = (BRIEF % (len(kept), max_connectives, words[0], words[1])) + (
+        "\n- Keep each statement paragraph concise (around %d words or fewer, preserving every cited "
+        "[eN], [node · layer], exact signed value, and [N] paper) so the total stays strictly under %d words."
+        % (per_para, words[1])
+    )
     failure, placeholders = None, 0
     for _attempt in range(2):                 # one more try when the reply is unreadable
         budget = None if deadline is None else deadline - time.time()

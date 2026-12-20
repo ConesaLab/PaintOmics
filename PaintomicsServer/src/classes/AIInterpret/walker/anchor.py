@@ -154,6 +154,30 @@ def resolve_anchor(card, network, org_dir, aliases=None):
     return None
 
 
+def infer_anchor_direction(anchor, overlay):
+    """Infer ``anchor['direction']`` from the perturbed node's relevant signed
+    layers when the design card left it unknown. Requires at least one relevant
+    signed layer with clear magnitude (``max_abs >= 1.0``) and nonzero sign so
+    minor feedback compensation never flips ``unknown``."""
+    if not anchor or overlay is None:
+        return anchor
+    if anchor.get("direction") not in (None, "", "unknown"):
+        return anchor
+    node = anchor.get("node")
+    layers = [layer for layer in ((getattr(overlay, "layers", None) or {}).get(node) or []) if layer.get("relevant")]
+    if not layers:
+        return anchor
+    from src.classes.AIInterpret.walker import overlay as ov_mod
+    max_abs = max((abs(val) for layer in layers for val in ov_mod.signed_values(layer)), default=0.0)
+    if max_abs < 1.0:
+        return anchor
+    sign = ov_mod.layer_sign(*layers)
+    if sign != 0:
+        anchor["direction"] = "up" if sign > 0 else "down"
+        anchor["direction_source"] = "data"
+    return anchor
+
+
 def add_anchor_edges(graph, network, anchor, rows, aliases=None):
     """Give the anchor its known transcriptional targets as tier-1 edges,
     tagged ``anchor:<source>``, for this run only: on the walked ``graph`` for

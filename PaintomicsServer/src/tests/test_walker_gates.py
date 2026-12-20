@@ -114,7 +114,9 @@ class GatesOnARunTest(unittest.TestCase):
         self.assertEqual(rec["design_card"]["source"], "user")
 
     def test_a_currency_leg_fails_the_artifact_gate(self):
-        net = net_mod.build_network("tst", self.data_dir)
+        data_dir = fx.make_data_dir()
+        self.addCleanup(shutil.rmtree, data_dir, True)
+        net = net_mod.build_network("tst", data_dir)
         graph = net.filter_pathway("KEGG:tst00001")
         ov = ov_mod.overlay_job(graph, fx.make_job())
         walker = policies.greedy(Walker(graph, ov, "KEGG:tst00001", params_for("pathway")))
@@ -412,6 +414,94 @@ class TitleGateOnResultsTest(unittest.TestCase):
         self.assertEqual(tiers.statement_tier({"legs": [1]}, chain), "mechanism")
         results = {"title": "Results", "summary": "Foxo1 rose."}
         self.assertEqual(tiers.mechanistic_verbs(results["title"] + " " + results["summary"]), [])
+
+
+    def test_narrator_receives_tier_near_anchor_and_gene_guidance(self):
+        from src.classes.AIInterpret.walker import narrate
+        data_dir = fx.make_data_dir()
+        self.addCleanup(shutil.rmtree, data_dir, True)
+        net = net_mod.build_network("tst", data_dir)
+        graph = net.filter_pathway("KEGG:tst00001")
+        ov = ov_mod.overlay_job(graph, fx.make_job())
+        walker = policies.greedy(Walker(graph, ov, "KEGG:tst00001", params_for("pathway")))
+        chain = walker.record()["chain"]
+        first_node = chain[0]["from"]
+        second_node = chain[0]["to"]
+        val = ov.layer_text(second_node).split("·")[0].split()[-1]
+        anchor = {"gene": walker.label(first_node), "node": first_node, "direction": "up", "in_graph": True}
+        statements = [
+            {"n": 1, "claim": "%s activates %s" % (walker.label(first_node), walker.label(second_node)),
+             "prose": "%s read %s [e1]." % (walker.label(second_node), val),
+             "cites": [[walker.label(first_node), "Gene expression"], [walker.label(second_node), "Gene expression"]],
+             "legs": [1], "tier": "mechanism"},
+            {"n": 2, "claim": "Eee shifted", "prose": "Eee shifted.", "cites": [["Eee", "Gene expression"]],
+             "legs": [1], "tier": "association"},
+        ]
+        prompts = []
+
+        class _Client(object):
+            def complete_json(self, messages, *args, **kwargs):
+                prompts.append((messages[0]["content"], messages[1]["content"]))
+                return {"title": "%s pathway changes" % walker.label(first_node),
+                        "summary": "%s rose." % walker.label(second_node),
+                        "paragraphs": [
+                            {"from_statement": 1, "legs": [1],
+                             "text": ("%s read %s [e1]. " % (walker.label(second_node), val)) * 12},
+                            {"from_statement": 2, "legs": [1],
+                             "text": ("%s read %s [e1]. " % (walker.label(second_node), val)) * 12},
+                        ]}
+
+        checks = {"gates": {}}
+        service._narrate(_Client(), "card", "chain", statements, [], walker, {}, "pathway:tst00001",
+                         checks, (10, 5000), anchor=anchor)
+        system_msg, user_msg = prompts[0]
+        self.assertIn("STATEMENT TIER GUIDANCE", system_msg)
+        self.assertIn("KEPT STATEMENTS", system_msg)
+        self.assertIn('"tier": "mechanism"', user_msg)
+        self.assertIn('"tier": "association"', user_msg)
+        self.assertIn('"near_anchor": true', user_msg)
+        self.assertIn("Genes with mechanism backing", user_msg)
+        self.assertIn("Genes with association-only backing", user_msg)
+        self.assertIn("Eee", user_msg.split("Genes with association-only backing")[1])
+
+        # Without any mechanism statement, narrate() instructs associational wording only
+        prompts.clear()
+        narrate.narrate(_Client(), "card", [{"n": 1, "tier": "association", "claim": "Bbb fell",
+                                             "cites": [["Bbb", "Gene expression"]]}],
+                        "chain", "", anchor=anchor)
+        self.assertIn("No kept statement has mechanism backing", prompts[0][1])
+
+
+    def test_unknown_anchor_direction_is_inferred_from_data_in_service_run(self):
+        data_dir = fx.make_data_dir()
+        self.addCleanup(shutil.rmtree, data_dir, True)
+        rec, _n, _g, _t = service.run(
+            fx.make_job(), "job-infer", "pathway:tst00001", policy="greedy",
+            data_dir=data_dir, use_mongo=False,
+            card_override={"perturbed_genes": ["Aaa"], "perturbation_direction": "unknown"})
+        self.assertEqual(rec["checks"]["anchor"]["gene"], "Aaa")
+        self.assertEqual(rec["checks"]["anchor"]["direction"], "up")
+        self.assertEqual(rec["checks"]["anchor"]["direction_source"], "data")
+
+
+    def test_narrator_caps_connectives_and_adds_per_paragraph_word_budget(self):
+        from src.classes.AIInterpret.walker import narrate
+        prompts = []
+
+        class _Client(object):
+            def complete_json(self, messages, *args, **kwargs):
+                prompts.append(messages[0]["content"])
+                return {"title": "Results", "summary": "Genes changed.",
+                        "paragraphs": [{"from_statement": i + 1, "legs": [1], "text": "Gene shifted."}
+                                       for i in range(20)]}
+
+        kept = [{"n": i + 1, "tier": "association", "claim": "G%d fell" % i,
+                 "cites": [["G%d" % i, "Gene expression"]]} for i in range(20)]
+        narrate.narrate(_Client(), "card", kept, "chain", "", words=(800, 3000))
+        system_msg = prompts[0]
+        self.assertIn("at most 5 connective paragraphs", system_msg)
+        self.assertIn("around 115 words or fewer", system_msg)
+        self.assertIn("strictly under 3000 words", system_msg)
 
 
 if __name__ == "__main__":

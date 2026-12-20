@@ -2520,5 +2520,229 @@ class WordingAndRecordTest(_Fixture):
         self.assertEqual(papers[1]["evidence"][0]["statement"], 1)
 
 
+class M2ImprovementsTest(_Fixture):
+    def test_beyond_passage_returns_quote_and_confirm_citations_surfaces_it(self):
+        merged, _ = self.walk()
+        leg = next(l for l in merged.record()["chain"] if l["kind"] == "step" and self.ov.r.get(l["to"]))
+        label = merged.label(leg["to"])
+        omic = next(layer["omic"] for layer in self.ov.layers[leg["to"]] if layer["relevant"])
+        quote = "We show that %s phosphorylates Bbb in stimulated cells." % label
+        store = literature.LiteratureStore()
+        store.add({"pmid": "111", "title": "%s study" % label, "abstract": quote})
+
+        class _OverclaimClient(object):
+            def complete_json(self, *_args, **_kwargs):
+                return {"supported": True, "section": "abstract", "quote": quote,
+                        "note": "Overclaim: drives apoptosis", "beyond_passage": True}
+
+        verdict = asyncio.run(literature.check_citation(
+            store, _OverclaimClient(), _PubMed(quote), 1, "%s phosphorylates Bbb" % label,
+            asyncio.Semaphore(1), time.time() + 60, sentence="%s drives apoptosis [1]." % label))
+        self.assertFalse(verdict["supported"])
+        self.assertTrue(verdict["beyond_passage"])
+        self.assertEqual(verdict["quote"], quote)
+
+        c = writer_mod.WriterContext(walker=merged, card="card", pubmed=_PubMed(quote), store=store,
+                                     client=_OverclaimClient(), count=(1, 4), deadline=time.time() + 60)
+        c.read.add(1)
+        stmt = {"claim": "%s moves" % label, "prose": "%s drives apoptosis [1]." % label,
+                "cites": [[label, omic]], "legs": [leg["n"]], "grounded_in": [],
+                "beyond": [{"claim": "%s phosphorylates Bbb" % label, "paper": 1, "hypothesis": False}],
+                "papers": [1]}
+        answer = asyncio.run(writer_mod.submit(c, json.dumps([stmt])))
+        self.assertIn("passage found (abstract:", answer)
+        self.assertIn(quote, answer)
+        self.assertIn("Reword the sentence citing [1]", answer)
+
+    def test_stop_event_overrides_store_stopped_and_fetching_cleared(self):
+        import threading
+        store = literature.LiteratureStore()
+        store.add({"pmid": "111", "title": "t", "abstract": "Aaa is a kinase of the test pathway."})
+        store.stopped.set()
+        claim = "Aaa phosphorylates Bbb and drives its degradation"
+        client = _Client({claim: {"supported": True, "section": "results",
+                                  "quote": "We show that Aaa “phosphorylates” Bbb in stimulated cells, which drives its degradation.",
+                                  "note": "ok", "beyond_passage": False}})
+        verdict = asyncio.run(literature.check_citation(
+            store, client, _PubMed(), 1, claim, asyncio.Semaphore(1), time.time() + 60,
+            stop_event=threading.Event()))
+        self.assertTrue(verdict["supported"])
+
+        merged, _ = self.walk()
+
+        async def write_one(c):
+            c.store.fetching["111"] = asyncio.Lock()
+
+        _, _, stage_store, _ = asyncio.run(parallel.write_in_parallel(
+            merged, "card", _PubMed(), None, PLAN, time.time() + 60, write_one=write_one))
+        self.assertTrue(stage_store.stopped.is_set())
+        self.assertEqual(stage_store.fetching, {})
+
+    def test_read_paper_uses_store_full_text_lists_sections_and_footer(self):
+        merged, _ = self.walk()
+        store = literature.LiteratureStore()
+        store.add({"pmid": "111", "title": "Aaa kinase", "abstract": "Aaa is a kinase."})
+        pubmed = _PubMed("Aaa is a kinase.")
+        from agents.tool_context import ToolContext
+        c = writer_mod.WriterContext(walker=merged, card="card", pubmed=pubmed, store=store,
+                                     citations=1, started=time.time(), deadline=time.time() + 60)
+        args = json.dumps({"ref_index": 1, "section": "results"})
+        ctx = ToolContext(context=c, tool_name="read_paper", tool_call_id="call_1", tool_arguments=args)
+        out = asyncio.run(writer_mod.read_paper.on_invoke_tool(ctx, args))
+        self.assertIn("(available sections: abstract, results, discussion)", out)
+        self.assertIn("budget: 0/3 searches, 1/2 reads", out)
+        self.assertEqual(pubmed.fetched, ["111"])
+        self.assertIn("results", c.papers[1]["sections"])
+
+        # Subsequent check_citation reuses store.full without calling fetch_papers again.
+        client = _Client({"Aaa phosphorylates Bbb": {
+            "supported": True, "section": "results",
+            "quote": "We show that Aaa “phosphorylates” Bbb in stimulated cells, which drives its degradation.",
+            "note": "ok", "beyond_passage": False}})
+        verdict = asyncio.run(literature.check_citation(
+            store, client, pubmed, 1, "Aaa phosphorylates Bbb", asyncio.Semaphore(1), time.time() + 60))
+        self.assertTrue(verdict["supported"])
+        self.assertEqual(pubmed.fetched, ["111"])
+
+    def test_preseed_references_and_writer_prompt(self):
+        merged, _ = self.walk()
+        # Inject a regulator from regulators.PANEL onto the first leg's dst label
+        first_leg = merged.chain[0]
+        saved_label = merged.network.nodes[first_leg.dst]["label"]
+        merged.network.nodes[first_leg.dst]["label"] = "Cish"
+        merged.anchor = {"gene": "Aaa", "node": first_leg.src, "direction": "up", "in_graph": True}
+        org_dir = os.path.join(self.data_dir, "current", "tst")
+        tf_path = os.path.join(org_dir, "mapping", "tf_targets.tsv")
+        os.makedirs(os.path.dirname(tf_path), exist_ok=True)
+        second_label = merged.label(merged.chain[-1].dst)
+        with open(tf_path, "w", encoding="utf-8") as handle:
+            handle.write("tf\ttarget\tsign\tsource\treferences\n"
+                         "Aaa\t%s\t1\tTEST\tPMID:1234567; 2345678\n" % second_label)
+
+        class _BatchPubMed(object):
+            def __init__(self):
+                self.batches = []
+
+            def fetch_abstracts(self, pmids):
+                self.batches.append(list(pmids))
+                return [{"pmid": p, "title": "Paper %s" % p, "abstract": "Text %s" % p,
+                         "year": "2020", "journal": "J Test",
+                         "mesh": ["Animals", "Mice", "B-Lymphocytes"], "pub_types": ["Journal Article"]}
+                        for p in pmids]
+
+        try:
+            store = literature.LiteratureStore()
+            pubmed = _BatchPubMed()
+            added = writer_mod.preseed_references(
+                store, pubmed, merged, card_ctx={"organism": "mouse", "system": "pre-B"}, org_dir=org_dir)
+            self.assertEqual(len(pubmed.batches), 1)
+            self.assertIn("9129017", pubmed.batches[0])
+            self.assertIn("1234567", pubmed.batches[0])
+            self.assertGreaterEqual(len(added), 2)
+            c = writer_mod.WriterContext(walker=merged, card="card", pubmed=pubmed, store=store,
+                                         legs=(1, len(merged.chain)), deadline=time.time() + 60)
+            prompt = writer_mod.writer_prompt(c)
+            self.assertIn("CURATED REFERENCES ALREADY AVAILABLE (call read_paper(N, 'abstract') before citing)",
+                          prompt)
+            self.assertIn("9129017", prompt)
+            self.assertIn("mouse · B-Lymphocytes", prompt)
+
+            # Offline mock without fetch_abstracts never fails.
+            self.assertEqual(writer_mod.preseed_references(
+                literature.LiteratureStore(), _PubMed(), merged, org_dir=org_dir), [])
+        finally:
+            merged.network.nodes[first_leg.dst]["label"] = saved_label
+            if os.path.isfile(tf_path):
+                os.remove(tf_path)
+
+    def test_coherent_part_splitting_and_others_for_dedup(self):
+        # 6 segments with one large segment (15 legs) and parts=6 -> split at jump boundaries only
+        # (never cutting the 15-leg segment 26..41 mid-cascade).
+        segs = [{"first": 1, "last": 5}, {"first": 7, "last": 10}, {"first": 12, "last": 15},
+                {"first": 17, "last": 20}, {"first": 22, "last": 25}, {"first": 27, "last": 41}]
+        parts = parallel.writer_parts(segs, 41, 6)
+        self.assertEqual(parts, [(1, 10), (11, 20), (21, 41)])
+
+        # others_for includes top 4 distinct gene labels walked in each sibling part.
+        merged, _ = self.walk()
+        seen_others = []
+
+        async def write_one(c):
+            return None
+
+        orig_run = writer_mod.run_writer_async
+
+        async def capture(c, others="", max_turns=24, **kwargs):
+            seen_others.append(others)
+            c.done = True
+            return c
+
+        writer_mod.run_writer_async = capture
+        try:
+            asyncio.run(parallel.write_in_parallel(merged, "card", _PubMed(), None, PLAN, time.time() + 60))
+        finally:
+            writer_mod.run_writer_async = orig_run
+        if len(seen_others) > 1:
+            self.assertTrue(any("(" in line and "): " in line for line in seen_others[0].splitlines()),
+                            seen_others)
+
+    def test_research_turn_cap_reserves_submit_turns_and_instructions_tuned(self):
+        from agents.items import ModelResponse
+        from agents.models.interface import Model
+        from agents.usage import Usage
+        from openai.types.responses import ResponseFunctionToolCall
+
+        merged, _ = self.walk()
+        leg = next(l for l in merged.record()["chain"] if l["kind"] == "step" and self.ov.r.get(l["to"]))
+        label = merged.label(leg["to"])
+        layer = self.ov.layers[leg["to"]][0]["omic"]
+        passing = [{"claim": "%s moves" % label, "prose": "%s moves, not relevant" % label,
+                    "cites": [[label, layer]], "legs": [leg["n"]], "grounded_in": [],
+                    "beyond": [], "papers": []}]
+
+        class _TurnCapped(Model):
+            def __init__(self):
+                self.calls = []
+
+            async def get_response(self, *_args, **kwargs):
+                tools = sorted(t.name for t in kwargs["tools"])
+                self.calls.append(tools)
+                n = len(self.calls)
+                if "search_literature" in tools:
+                    item = ResponseFunctionToolCall(
+                        arguments=json.dumps({"query": "q%d" % n, "topic_tag": "t"}),
+                        call_id="c%d" % n, name="search_literature", type="function_call", id="f%d" % n)
+                else:
+                    item = ResponseFunctionToolCall(
+                        arguments=json.dumps({"statements_json": json.dumps(passing)}),
+                        call_id="c%d" % n, name="submit_statements", type="function_call", id="f%d" % n)
+                return ModelResponse(output=[item], usage=Usage(), response_id=None)
+
+            def stream_response(self, *args, **kwargs):
+                raise NotImplementedError
+
+        c = writer_mod.WriterContext(walker=merged, card="card", pubmed=_PubMed(), citations=5, count=(1, 4),
+                                     legs=(1, len(merged.chain)), deadline=time.time() + 60)
+        model = _TurnCapped()
+        asyncio.run(writer_mod.run_writer_async(c, max_turns=16, model=model))
+        self.assertTrue(c.done)
+        self.assertEqual(c.research_turn_cap, 8)
+        self.assertEqual(c.turns_used, 9)
+        self.assertIn("search_literature", model.calls[7])
+        self.assertNotIn("search_literature", model.calls[8])
+        self.assertIn("submit_statements", model.calls[8])
+
+        self.assertNotIn("Use check_my_citations before it.", writer_mod.INSTRUCTIONS)
+        self.assertIn("check_my_citations", [t.name for t in writer_mod.WRITER_TOOLS])
+        self.assertIn("Optional:", writer_mod.check_my_citations.description)
+        self.assertIn("submit_statements already checks every citation automatically",
+                      writer_mod.check_my_citations.description)
+        self.assertEqual(parallel.WRITER_TURNS, 24)
+        self.assertEqual(parallel.PLANS["network"]["max_seeds"], 8)
+        self.assertEqual(parallel.PLANS["network"]["seed_steps"], (5, 7))
+        self.assertEqual(parallel.PLANS["network"]["walk_seconds"], 160)
+        self.assertEqual(parallel.PLANS["network"]["writer_seconds"], 220)
+
+
 if __name__ == "__main__":
     unittest.main()
